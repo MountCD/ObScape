@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Бэкэнд, через который агент ходит в модель.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,19 +44,43 @@ pub struct AgentConfig {
     /// нужно разное время). Дефолт — `DEFAULT_TIMEOUT_SECS`.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    /// Список всех доступных для использования инструментов, описанных в mcp.json.
-    pub tools: HashMap<String, ToolRights>, // String на время, в будущем тут будет сам Tool.
+    /// Права на инструменты из `mcp.json` и встроенные инструменты.
+    /// Отсутствие записи означает `Deny` — инструменты включаются явно.
+    #[serde(default)]
+    pub tools: HashMap<String, ToolRights>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+/// Что агент может делать с инструментом.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolRights {
+    /// Выполнять без подтверждения.
+    #[serde(alias = "approve", alias = "allow")]
     Approve,
+    /// Требуется подтверждение (пока не реализовано: вызов отклоняется).
+    #[serde(alias = "ask")]
     Ask,
+    /// Не выполнять.
+    #[serde(alias = "deny")]
+    #[default]
     Deny,
+}
+
+/// Дефолтное имя файла с описанием MCP-серверов.
+pub const DEFAULT_MCP_FILE: &str = "mcp.json";
+
+fn default_mcp_file() -> String {
+    DEFAULT_MCP_FILE.to_string()
 }
 
 /// Дефолт для `timeout_secs`, если поле не задано в config.toml.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Запас поверх `timeout_secs` агента для внешнего таймаута HTTP-запроса.
+pub const REQUEST_TIMEOUT_SLACK: Duration = Duration::from_secs(60);
+
+/// Дополнительный запас при поиске «зависших» ходов: даже если агент
+/// ответил в конце своего бюджета, реaper не должен трогать его строки.
+pub const STALE_TURN_MARGIN: Duration = Duration::from_secs(60);
 
 fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
@@ -94,9 +120,23 @@ pub struct Config {
     /// `None` — `<каталог конфига>/control.sock`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_socket: Option<String>,
-    /// Сюда указывается файл mcp.json, содержащий все доступные инструменты.
+    /// Файл с описанием MCP-серверов. Относительный путь считается
+    /// от каталога `config.toml` (там же, где лежит `control.sock`).
+    #[serde(default = "default_mcp_file")]
     pub mcp_file: String,
     pub agents: HashMap<String, AgentConfig>,
+}
+
+/// Бюджет одного HTTP-запроса: самый длинный `timeout_secs` включённого
+/// агента плюс запас. Используется и `TimeoutLayer`, и реaper'ом ходов.
+pub fn request_timeout(cfg: &Config) -> Duration {
+    cfg.agents
+        .values()
+        .filter(|a| a.enabled)
+        .map(|a| Duration::from_secs(a.timeout_secs))
+        .max()
+        .unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+        + REQUEST_TIMEOUT_SLACK
 }
 
 impl Config {
@@ -106,6 +146,17 @@ impl Config {
             .iter()
             .find(|(_, a)| a.enabled && a.main)
             .map(|(name, _)| name.as_str())
+    }
+
+    /// Абсолютный путь к `mcp_file`: относительный путь — от каталога
+    /// конфига, абсолютный используется как есть.
+    pub fn mcp_path(&self, config_dir: &Path) -> PathBuf {
+        let path = Path::new(&self.mcp_file);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            config_dir.join(path)
+        }
     }
 
     /// Копия конфига с вырезанными секретами: пароль БД, `api_key` и
@@ -681,6 +732,12 @@ fn warn_if_world_readable(path: &str) {
 }
 
 pub fn init_config(overrides: &PathOverrides) -> Result<(), ConfigError> {
+    init_config_inner(overrides, true)
+}
+
+/// Общая реализация `--init`. `open_editor = false` нужен тестам: они
+/// проверяют содержимое шаблона и не должны запускать `notepad`/`xdg-open`.
+fn init_config_inner(overrides: &PathOverrides, open_editor: bool) -> Result<(), ConfigError> {
     let mut path = resolve_config_path(overrides)?;
     if !fs::exists(&path).map_err(ConfigError::Io)? {
         fs::create_dir_all(&path).map_err(ConfigError::Io)?;
@@ -707,7 +764,7 @@ history_limit = 50
 # Unix-сокет управления (get/reload/set — подгрузка конфига на лету).
 # По умолчанию: <каталог конфига>/control.sock
 # control_socket = "/run/obscape/control.sock"
-# Файл mcp.json со списком доступных инструментов.
+# Файл mcp.json со списком доступных MCP-серверов (если его нет — только встроенные инструменты).
 mcp_file = "mcp.json"
 
 [agents.primary]
@@ -743,7 +800,7 @@ tools = {}
         .map_err(ConfigError::Io)?;
     println!("Config template created: {}", path);
 
-    if !is_containerized() {
+    if open_editor && !is_containerized() {
         #[cfg(target_os = "windows")]
         {
             let _ = std::process::Command::new("notepad").arg(&path).spawn();
@@ -1117,7 +1174,7 @@ mod tests {
 
         let dir_str = tmp.to_str().unwrap().to_string();
         let o = PathOverrides::with_config_dir(&dir_str);
-        super::init_config(&o).unwrap();
+        super::init_config_inner(&o, false).unwrap();
 
         // Каталог — 0700.
         let dir_mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
@@ -1138,6 +1195,39 @@ mod tests {
     }
 
     #[test]
+    fn init_config_template_is_valid_toml_and_loads_as_config() {
+        let tmp = std::env::temp_dir().join(format!(
+            "obscape-test-init-template-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let dir_str = tmp.to_str().unwrap().to_string();
+        let o = PathOverrides::with_config_dir(&dir_str);
+        super::init_config_inner(&o, false).unwrap();
+
+        let text = std::fs::read_to_string(tmp.join("config.toml")).unwrap();
+        let parsed: Config = toml::from_str(&text).expect("generated template must be valid TOML");
+
+        assert!(parsed.autogenerated);
+        assert_eq!(parsed.mcp_file, "mcp.json");
+        assert_eq!(
+            parsed.database_url,
+            "postgres://user:pass@localhost:5432/obscape"
+        );
+        let primary = parsed.agents.get("primary").expect("primary agent");
+        assert!(primary.enabled);
+        assert!(primary.main);
+        assert!(primary.tools.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn safe_toml_error_does_not_contain_secrets() {
         let malformed = "api_key = \"super-secret-token-12345\" invalid_token\n";
         let err: toml::de::Error = toml::from_str::<Config>(malformed).unwrap_err();
@@ -1149,5 +1239,39 @@ mod tests {
         let safe = super::safe_toml_error(malformed, &err);
         assert!(!safe.contains("super-secret-token-12345"));
         assert!(safe.contains("at line 1, column 38:"));
+    }
+
+    #[test]
+    fn mcp_path_is_relative_to_config_dir() {
+        let mut c = config(vec![("x", agent(true))]);
+        assert_eq!(
+            c.mcp_path(std::path::Path::new("/etc/obscape")),
+            std::path::PathBuf::from("/etc/obscape/mcp.json")
+        );
+        c.mcp_file = "/opt/mcp.json".into();
+        assert_eq!(
+            c.mcp_path(std::path::Path::new("/etc/obscape")),
+            std::path::PathBuf::from("/opt/mcp.json")
+        );
+    }
+
+    #[test]
+    fn tool_rights_default_to_deny_and_accept_lowercase() {
+        let raw = r#"
+            enabled = true
+            model_id = "m"
+            api_url = "https://api.example.com/v1/chat/completions"
+            personality_prompt = "p"
+            [tools]
+            echo = "approve"
+            time = "ask"
+        "#;
+        let a: AgentConfig = toml::from_str(raw).unwrap();
+        assert_eq!(a.tools["echo"], super::ToolRights::Approve);
+        assert_eq!(a.tools["time"], super::ToolRights::Ask);
+        assert_eq!(
+            a.tools.get("missing").copied().unwrap_or_default(),
+            super::ToolRights::Deny
+        );
     }
 }

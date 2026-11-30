@@ -1,7 +1,14 @@
 // PostgreSQL-backed message store.
+use crate::time::iso_from_millis;
 use crate::vision::StoredMedia;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Advisory-lock key for schema setup. It serialises `open_db` between
+/// processes (and parallel tests) so concurrent `CREATE TABLE IF NOT EXISTS`
+/// cannot race on the PostgreSQL catalog.
+const SCHEMA_LOCK_KEY: i64 = 0x0B_5C_4A_9E;
 
 /// Сообщение, хранимое в БД и используемое при формировании LLM-запроса.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +179,10 @@ pub struct JsonRequestMessage {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
+    /// Объявления инструментов в формате OpenAI `tools[]`. Пустой массив
+    /// не сериализуется, чтобы обычные запросы не менялись.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<serde_json::Value>,
 }
 
 /// Опции стрима. Включаем `include_usage`, чтобы провайдеры, которые
@@ -183,6 +194,15 @@ pub struct StreamOptions {
 
 impl JsonRequestMessage {
     pub fn new(model: String, messages: Vec<LlmMessage>, stream: bool) -> Self {
+        Self::with_tools(model, messages, stream, Vec::new())
+    }
+
+    pub fn with_tools(
+        model: String,
+        messages: Vec<LlmMessage>,
+        stream: bool,
+        tools: Vec<serde_json::Value>,
+    ) -> Self {
         JsonRequestMessage {
             model,
             messages,
@@ -190,6 +210,7 @@ impl JsonRequestMessage {
             stream_options: stream.then_some(StreamOptions {
                 include_usage: false,
             }),
+            tools,
         }
     }
 }
@@ -222,6 +243,32 @@ impl ContentStruc {
             tool_call_id: None,
             media: Vec::new(),
         }
+    }
+
+    /// Реплика ассистента, состоящая из вызовов инструментов (`content`
+    /// у таких сообщений часто `null`).
+    pub fn assistant_tool_calls(
+        time: String,
+        chat_id: i64,
+        user_id: i64,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        let mut content = Self::new(time, chat_id, user_id, String::new());
+        content.tool_calls = Some(tool_calls);
+        content
+    }
+
+    /// Результат работы инструмента, привязанный к `tool_call.id`.
+    pub fn tool_result(
+        time: String,
+        chat_id: i64,
+        user_id: i64,
+        call_id: String,
+        result: String,
+    ) -> Self {
+        let mut content = Self::new(time, chat_id, user_id, result);
+        content.tool_call_id = Some(call_id);
+        content
     }
 
     /// То же сообщение, но с прикреплёнными картинками.
@@ -273,6 +320,17 @@ impl Database {
     pub async fn open_db(url: &str) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
 
+        // Схему создаём одной транзакцией под advisory-блокировкой: два
+        // процесса (или параллельные тесты) не должны одновременно выполнять
+        // `CREATE TABLE IF NOT EXISTS` — PostgreSQL в этом случае всё равно
+        // может выдать конфликт в системном каталоге. Транзакция заодно не
+        // оставляет частично применённую миграцию при ошибке.
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SCHEMA_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+
         // Авто-создание таблицы при первом запуске.
         sqlx::query(
             r#"
@@ -288,7 +346,7 @@ impl Database {
             )
             "#,
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
 
         // Чаты: агент закрепляется за чатом один раз, при создании.
@@ -302,7 +360,7 @@ impl Database {
             )
             "#,
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
 
         // Индекс для быстрых выборок по чату/времени.
@@ -312,16 +370,51 @@ impl Database {
                 ON messages (chat_id, "time")
             "#,
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
 
         // Картинки пользователя (vision, `save_media = true`). Для баз,
         // созданных до появления vision, колонки ещё нет — `ADD COLUMN
         // IF NOT EXISTS` доводит схему до актуальной без ручной миграции.
         sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS media TEXT"#)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await?;
 
+        // Tool calling: старые базы создавались без этих колонок, а
+        // `message` была NOT NULL — ответ модели с `content: null` и
+        // вызовами инструментов туда не записать.
+        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_calls TEXT"#)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_call_id TEXT"#)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(r#"ALTER TABLE messages ALTER COLUMN message DROP NOT NULL"#)
+            .execute(&mut *tx)
+            .await?;
+
+        // Состояние хода. `pending` — реплики ещё незавершённого запроса, их не
+        // нужно показывать модели; `failed` — отменённый/завершившийся
+        // ошибкой ход, оставленный для диагностики. Старые строки получают
+        // `completed` через DEFAULT.
+        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS turn_id BIGINT"#)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'completed'"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(r#"CREATE INDEX IF NOT EXISTS messages_turn_idx ON messages (turn_id)"#)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"CREATE INDEX IF NOT EXISTS messages_state_time_idx ON messages (state, "time")"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
         Ok(Database { pool })
     }
 
@@ -344,10 +437,16 @@ impl Database {
 
     /// Прочитать системные сообщения чата плюс последние `limit` обычных —
     /// то, что реально уходит модели. Порядок хронологический.
+    ///
+    /// В историю попадают только зафиксированные (`completed`) ходы и строки
+    /// текущего хода `current_turn_id` (независимо от его состояния — reaper
+    /// мог пометить длинный активный ход как `failed`). Отменённые запросы
+    /// поэтому не отравляют контекст, даже если их строки ещё не убраны.
     pub async fn export_chat_recent(
         &self,
         chat_id: i64,
         limit: u32,
+        current_turn_id: Option<i64>,
     ) -> Result<Vec<JsonMessageContent>, sqlx::Error> {
         let rows = sqlx::query_as::<_, MessageRow>(
             r#"
@@ -362,6 +461,7 @@ impl Database {
                     SELECT id, "time", chat_id, user_id, role, message, tool_calls, tool_call_id, media
                     FROM messages
                     WHERE chat_id = $1 AND role <> 'system'
+                      AND (state = 'completed' OR turn_id = $3)
                     ORDER BY "time" DESC, id DESC
                     LIMIT $2
                 ) AS recent
@@ -371,19 +471,20 @@ impl Database {
         )
         .bind(chat_id)
         .bind(i64::from(limit))
+        .bind(current_turn_id)
         .fetch_all(&self.pool)
         .await?;
 
         rows.into_iter().map(MessageRow::into_message).collect()
     }
 
-    /// Добавить одно сообщение. Возвращает `id` строки — по нему сообщение
-    /// можно откатить через [`Database::delete_message`].
-    ///
-    /// Картинки (`content.media`) сохраняются в БД только здесь и только
-    /// в том случае, если вызывающий код их туда положил (это делает
-    /// `Assistant` при `save_media = true`).
-    pub async fn add_message(&self, message: JsonMessageContent) -> Result<i64, sqlx::Error> {
+    /// Внутренняя вставка строки с заданным состоянием хода.
+    async fn insert_message(
+        &self,
+        message: JsonMessageContent,
+        turn_id: Option<i64>,
+        state: &str,
+    ) -> Result<i64, sqlx::Error> {
         let calls = message
             .content
             .tool_calls
@@ -400,8 +501,8 @@ impl Database {
 
         let row: (i64,) = sqlx::query_as(
             r#"
-            INSERT INTO messages ("time", chat_id, user_id, role, message, tool_calls, tool_call_id, media)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO messages ("time", chat_id, user_id, role, message, tool_calls, tool_call_id, media, turn_id, state)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             RETURNING id
             "#,
         )
@@ -413,9 +514,71 @@ impl Database {
         .bind(calls)
         .bind(message.content.tool_call_id.as_deref())
         .bind(media)
+        .bind(turn_id)
+        .bind(state)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.0)
+    }
+
+    /// Добавить уже завершённое сообщение (системный промпт, тесты).
+    pub async fn add_message(&self, message: JsonMessageContent) -> Result<i64, sqlx::Error> {
+        self.insert_message(message, None, "completed").await
+    }
+
+    /// Начать ход: пользовательская реплика пишется как `pending`, а её id
+    /// становится `turn_id` для всех остальных строк этого хода.
+    pub async fn begin_turn(&self, message: JsonMessageContent) -> Result<i64, sqlx::Error> {
+        let id = self.insert_message(message, None, "pending").await?;
+        sqlx::query(r#"UPDATE messages SET turn_id = $1 WHERE id = $1"#)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    /// Добавить строку незавершённого хода (assistant / tool).
+    pub async fn add_turn_message(
+        &self,
+        message: JsonMessageContent,
+        turn_id: i64,
+    ) -> Result<i64, sqlx::Error> {
+        self.insert_message(message, Some(turn_id), "pending").await
+    }
+
+    /// Зафиксировать ход: все его строки становятся видимыми в истории.
+    pub async fn complete_turn(&self, turn_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(r#"UPDATE messages SET state = 'completed' WHERE turn_id = $1"#)
+            .bind(turn_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Удалить все строки хода (компенсация при фатальной ошибке).
+    pub async fn delete_turn(&self, turn_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(r#"DELETE FROM messages WHERE turn_id = $1"#)
+            .bind(turn_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Пометить старые `pending`-ходы как `failed`. Вызывается на старте и
+    /// лениво перед новым ходом, чтобы отменённые future не оставляли
+    /// реплики в активной истории вечно.
+    pub async fn fail_stale_turns(&self, max_age: Duration) -> Result<u64, sqlx::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let cutoff = iso_from_millis(now.saturating_sub(max_age).as_millis() as i64);
+        let result = sqlx::query(
+            r#"UPDATE messages SET state = 'failed' WHERE state = 'pending' AND "time" < $1"#,
+        )
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Картинки конкретного сообщения по его `id` (роут `/v1/media/{id}`):
@@ -558,7 +721,131 @@ impl MessageRow {
 
 #[cfg(test)]
 mod tests {
-    use super::Roles;
+    use super::{Database, Roles};
+
+    fn test_database_url() -> Option<String> {
+        match std::env::var("OBSCAPE_TEST_DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => Some(url),
+            _ => {
+                if std::env::var_os("OBSCAPE_REQUIRE_TEST_DATABASE").is_some() {
+                    panic!(
+                        "OBSCAPE_TEST_DATABASE_URL must be set when \
+                         OBSCAPE_REQUIRE_TEST_DATABASE is set"
+                    );
+                }
+                eprintln!("OBSCAPE_TEST_DATABASE_URL is not set, skipping");
+                None
+            }
+        }
+    }
+
+    async fn legacy_schema_case(
+        admin: &sqlx::PgPool,
+        base_url: &str,
+        schema: &str,
+    ) -> Result<(), String> {
+        // Схема старого релиза: без tool-полей, `message` — NOT NULL.
+        // `schema` сгенерирован здесь из pid/времени, без пользовательского
+        // ввода; AssertSqlSafe нужен только потому, что SQLx 0.9 не принимает
+        // динамические строки по умолчанию.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"CREATE TABLE "{schema}".messages (
+                id       BIGSERIAL PRIMARY KEY,
+                "time"   TEXT   NOT NULL,
+                chat_id  BIGINT NOT NULL,
+                user_id  BIGINT NOT NULL,
+                role     TEXT   NOT NULL,
+                message  TEXT   NOT NULL
+            )"#
+        )))
+        .execute(admin)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO "{schema}".messages ("time", chat_id, user_id, role, message)
+               VALUES ('2026-01-01T00:00:00.000Z', 1, 1, 'user', 'legacy')"#
+        )))
+        .execute(admin)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // `open_db` должен привести схему к текущей, не удаляя старые строки.
+        let mut url = reqwest::Url::parse(base_url).map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair("options", &format!("-c search_path={schema}"));
+        let db = Database::open_db(url.as_str())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            r#"SELECT column_name, is_nullable
+               FROM information_schema.columns
+               WHERE table_schema = $1 AND table_name = 'messages'"#,
+        )
+        .bind(schema)
+        .fetch_all(&db.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        for name in ["media", "tool_calls", "tool_call_id", "turn_id", "state"] {
+            assert!(
+                columns.iter().any(|(column, _)| column == name),
+                "missing migrated column `{name}`: {columns:?}"
+            );
+        }
+        let message_nullable = columns
+            .iter()
+            .find(|(column, _)| column == "message")
+            .map(|(_, nullable)| nullable == "YES");
+        assert_eq!(message_nullable, Some(true), "message must be nullable");
+
+        let (message, state): (Option<String>, String) =
+            sqlx::query_as(r#"SELECT message, state FROM messages WHERE message = 'legacy'"#)
+                .fetch_one(&db.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        assert_eq!(message.as_deref(), Some("legacy"));
+        assert_eq!(state, "completed");
+
+        // Новый формат должен записываться: assistant-строка без текста.
+        sqlx::query(
+            r#"INSERT INTO messages ("time", chat_id, user_id, role, message, tool_calls)
+               VALUES ('2026-01-01T00:00:01.000Z', 1, 1, 'assistant', NULL, '[]')"#,
+        )
+        .execute(&db.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_db_migrates_legacy_schema_without_data_loss() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let schema = format!(
+            "obscape_migration_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let admin = sqlx::PgPool::connect(&url).await.expect("postgres");
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
+            .execute(&admin)
+            .await
+            .expect("create schema");
+
+        let result = legacy_schema_case(&admin, &url, &schema).await;
+
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        )))
+        .execute(&admin)
+        .await;
+        result.unwrap();
+    }
 
     #[test]
     fn role_round_trip() {

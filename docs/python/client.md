@@ -39,7 +39,8 @@ ObScapeClient(
 - `agent` — ключ из `config.agents`; не указан → агент с `main = true`
   (в поле JSON не попадает вообще).
 - Возвращает `{chat_id, time, message, tools}`: `time` — Unix-секунды,
-  `tools` сейчас всегда `[]`.
+  `tools` — результаты вызовов инструментов за этот ход
+  (`{call_id, name, result}` или `{call_id, name, error}`); без вызовов `[]`.
 
 ### `send_message(user_id: int, chat_id: int, message: str) -> dict`
 

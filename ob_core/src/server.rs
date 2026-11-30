@@ -1,5 +1,5 @@
 use crate::Assistant;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::database::Database;
 use axum::{
     Json, Router,
@@ -13,8 +13,9 @@ use axum::{
     routing::{get, post},
 };
 use ob_common::time::unix_secs;
+use ob_common::tools::{executor::ToolOutcome, registry::ToolRegistry};
 use ob_common::vision::{self, VisionInput};
-use ob_lib::MediaInput;
+use ob_lib::{MediaInput, Reply};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -34,27 +35,10 @@ const HEALTH_DB_TIMEOUT: Duration = Duration::from_secs(2);
 /// Период keep-alive-комментариев в SSE-потоке: прокси и браузеры
 /// рвут «тихое» соединение, а комментарий `:` держит его живым.
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
-/// Запас поверх `timeout_secs` агента для `TimeoutLayer`.
-///
-/// Своего таймаута у роутера быть не должно: `Assistant` уже ограничивает
-/// каждый запрос апстрима значением `timeout_secs` из конфига, а медленная
-/// локальная модель легко превышает любой захардкоженный лимит (200 с у
-/// `bonsai-27b` — норма). Поэтому слой ставится с запасом, чтобы он ловил
-/// только по-настоящему зависшие запросы, а не работающую модель.
-const REQUEST_TIMEOUT_SLACK: Duration = Duration::from_secs(60);
-
-/// Таймаут роутера: максимальный `timeout_secs` включённого агента плюс
-/// [`REQUEST_TIMEOUT_SLACK`]. Считается на каждый запрос, поэтому
-/// `set`/`reload` через control-сокет учитывается без рестарта.
-fn request_timeout(cfg: &Config) -> Duration {
-    cfg.agents
-        .values()
-        .filter(|a| a.enabled)
-        .map(|a| Duration::from_secs(a.timeout_secs))
-        .max()
-        .unwrap_or(Duration::from_secs(ob_common::config::DEFAULT_TIMEOUT_SECS))
-        + REQUEST_TIMEOUT_SLACK
-}
+// Запас поверх `timeout_secs` агента живёт в `config::request_timeout`:
+// `Assistant` уже ограничивает каждый запрос апстрима, а слой ловит только
+// по-настоящему зависшие запросы. Таймаут считается на каждый запрос, поэтому
+// `set`/`reload` через control-сокет учитывается без рестарта.
 
 /// Состояние, разделяемое между всеми хэндлерами.
 #[derive(Clone)]
@@ -68,6 +52,14 @@ impl AppState {
         AppState {
             db: db.clone(),
             assistant: Arc::new(Assistant::new(db, cfg)),
+        }
+    }
+
+    /// Как [`AppState::new`], но с реестром инструментов из `mcp.json`.
+    pub fn with_tools(db: Database, cfg: Config, tools: ToolRegistry) -> Self {
+        AppState {
+            db: db.clone(),
+            assistant: Arc::new(Assistant::with_tools(db, cfg, tools)),
         }
     }
 }
@@ -87,7 +79,7 @@ pub fn router(state: AppState) -> Router {
         .merge(chat)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            request_timeout(&state.assistant.config()),
+            config::request_timeout(&state.assistant.config()),
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -107,8 +99,8 @@ async fn require_token(State(state): State<AppState>, req: Request, next: Next) 
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
-        .filter(|(v,_)| v.eq_ignore_ascii_case("bearer"))
-        .map(|(_,token)| token.trim_start())
+        .filter(|(v, _)| v.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim_start())
         .filter(|v| !v.is_empty());
     match presented {
         Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => next.run(req).await,
@@ -180,23 +172,24 @@ pub struct NewChatIn {
     pub stream: bool,
 }
 
-/// Ответ ядра: идентификатор чата, метка времени, текст ассистента, инструменты.
+/// Ответ ядра: идентификатор чата, метка времени, текст ассистента и
+/// всё, что выполнили инструменты за этот ход.
 #[derive(Debug, Serialize)]
 pub struct AssistantOut {
     pub chat_id: i64,
     /// Unix-time в секундах.
     pub time: i64,
     pub message: String,
-    pub tools: Vec<serde_json::Value>,
+    pub tools: Vec<ToolOutcome>,
 }
 
 impl AssistantOut {
-    fn new(chat_id: i64, message: String) -> Self {
+    fn new(chat_id: i64, reply: Reply) -> Self {
         AssistantOut {
             chat_id,
             time: unix_secs(),
-            message,
-            tools: Vec::new(),
+            message: reply.message,
+            tools: reply.tools,
         }
     }
 }
@@ -213,6 +206,7 @@ enum StreamOut {
         chat_id: i64,
         time: i64,
         message: String,
+        tools: Vec<ToolOutcome>,
         done: bool,
     },
     /// Ошибка на середине потока (или обрыв апстрима).
@@ -512,6 +506,7 @@ fn stream_response(mut events: ob_lib::ChatStream) -> Response {
                     chat_id: out.chat_id,
                     time: out.time,
                     message: out.message,
+                    tools: out.tools,
                     done: true,
                 },
             };
@@ -531,7 +526,11 @@ mod tests {
     use base64::Engine as _;
     use http_body_util::BodyExt;
     use ob_common::config::AgentConfig;
+    use ob_common::database::{ContentStruc, JsonMessageContent, Roles};
+    use ob_common::time::now_iso;
     use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
     use tower::ServiceExt;
 
     /// Конфиг с одним агентом, смотрящим на `api_url`.
@@ -588,6 +587,25 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
             .unwrap()
+    }
+
+    /// URL тестового Postgres. Локально тест без него пропускается, но CI
+    /// выставляет `OBSCAPE_REQUIRE_TEST_DATABASE=1`, чтобы «пропуск» не
+    /// выглядел как успешная проверка.
+    fn test_database_url() -> Option<String> {
+        match std::env::var("OBSCAPE_TEST_DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => Some(url),
+            _ => {
+                if std::env::var_os("OBSCAPE_REQUIRE_TEST_DATABASE").is_some() {
+                    panic!(
+                        "OBSCAPE_TEST_DATABASE_URL must be set when \
+                         OBSCAPE_REQUIRE_TEST_DATABASE is set"
+                    );
+                }
+                eprintln!("OBSCAPE_TEST_DATABASE_URL is not set, skipping");
+                None
+            }
+        }
     }
 
     #[tokio::test]
@@ -707,8 +725,7 @@ mod tests {
     /// Без переменной окружения тест пропускается.
     #[tokio::test]
     async fn chat_round_trip_with_mocked_upstream() {
-        let Ok(db_url) = std::env::var("OBSCAPE_TEST_DATABASE_URL") else {
-            eprintln!("OBSCAPE_TEST_DATABASE_URL is not set, skipping");
+        let Some(db_url) = test_database_url() else {
             return;
         };
 
@@ -816,13 +833,379 @@ mod tests {
         );
     }
 
+    /// Два запроса в один чат не должны читать одну и ту же историю.
+    /// Первый upstream отвечает только после сигнала; второй ход обязан
+    /// дождаться его и увидеть уже зафиксированный ответ.
+    #[tokio::test]
+    async fn concurrent_messages_in_one_chat_are_serialized() {
+        let Some(db_url) = test_database_url() else {
+            return;
+        };
+
+        let arrived: Arc<Notify> = Arc::new(Notify::new());
+        let release: Arc<Notify> = Arc::new(Notify::new());
+        let seen: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let arrived_in_mock = arrived.clone();
+        let release_in_mock = release.clone();
+        let seen_in_mock = seen.clone();
+        let mock = Router::new().route(
+            "/v1/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let arrived = arrived_in_mock.clone();
+                let release = release_in_mock.clone();
+                let seen = seen_in_mock.clone();
+                async move {
+                    let last = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().push(body.clone());
+                    if last == "A" {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{ "message": { "content": format!("answer:{last}") } }]
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let app = router(AppState::new(
+            db,
+            test_config(&format!("http://{addr}/v1/")),
+        ));
+
+        let (status, json) = call(
+            app.clone(),
+            post_json("/v1/chat/new", r#"{"user_id":42,"message":"seed"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let chat_id = json["chat_id"].as_i64().unwrap();
+
+        // Сначала доводим A до апстрима, чтобы он гарантированно первым
+        // захватил блокировку чата.
+        let app_a = app.clone();
+        let task_a = tokio::spawn(async move {
+            let body = format!(r#"{{"user_id":42,"chat_id":{chat_id},"message":"A"}}"#);
+            call(app_a, post_json("/v1/chat/message", body)).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("upstream was not called");
+        assert_eq!(seen.lock().unwrap().len(), 2, "seed + A expected");
+
+        // B ждёт блокировку и не должен попасть в апстрим.
+        let app_b = app.clone();
+        let task_b = tokio::spawn(async move {
+            let body = format!(r#"{{"user_id":42,"chat_id":{chat_id},"message":"B"}}"#);
+            call(app_b, post_json("/v1/chat/message", body)).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "second turn started too early"
+        );
+        release.notify_one();
+
+        let (ra, rb) = tokio::join!(task_a, task_b);
+        let (sa, ja) = ra.unwrap();
+        let (sb, jb) = rb.unwrap();
+        assert_eq!(sa, StatusCode::OK, "{ja}");
+        assert_eq!(sb, StatusCode::OK, "{jb}");
+
+        let last_b = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|body| {
+                body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .and_then(|m| m["content"].as_str())
+                    == Some("B")
+            })
+            .cloned()
+            .expect("request for B");
+        let contents: Vec<&str> = last_b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            contents,
+            ["s\n\np", "seed", "answer:seed", "A", "answer:A", "B"]
+        );
+    }
+
+    /// Отменённый запрос оставляет строку `pending`, но она не попадает
+    /// в историю следующего хода.
+    #[tokio::test]
+    async fn cancelled_turn_is_hidden_from_next_history() {
+        let Some(db_url) = test_database_url() else {
+            return;
+        };
+
+        let started: Arc<Notify> = Arc::new(Notify::new());
+        let started_in_mock = started.clone();
+        let mock = Router::new().route(
+            "/v1/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let started = started_in_mock.clone();
+                async move {
+                    let last = body["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if last == "cancel" {
+                        started.notify_one();
+                        // Клиент отменит запрос; future и эта заглушка будут
+                        // брошены без всякого асинхронного отката.
+                        std::future::pending::<()>().await;
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{ "message": { "content": format!("answer:{last}") } }]
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let app = router(AppState::new(
+            db,
+            test_config(&format!("http://{addr}/v1/")),
+        ));
+
+        let (status, json) = call(
+            app.clone(),
+            post_json("/v1/chat/new", r#"{"user_id":42,"message":"seed"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let chat_id = json["chat_id"].as_i64().unwrap();
+
+        let app_cancel = app.clone();
+        let cancel = tokio::spawn(async move {
+            let body = format!(r#"{{"user_id":42,"chat_id":{chat_id},"message":"cancel"}}"#);
+            call(app_cancel, post_json("/v1/chat/message", body)).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("upstream was not called");
+        cancel.abort();
+        let _ = cancel.await;
+
+        let body = format!(r#"{{"user_id":42,"chat_id":{chat_id},"message":"after"}}"#);
+        let (status, json) = call(app, post_json("/v1/chat/message", body)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        // История содержит "after", но не отменённый "cancel".
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let history = db.export_chat_recent(chat_id, 50, None).await.unwrap();
+        let texts: Vec<String> = history
+            .iter()
+            .map(|m| {
+                serde_json::to_value(m).unwrap()["content"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert!(!texts.iter().any(|t| t == "cancel"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "after"), "{texts:?}");
+    }
+
+    /// \"pending\"-строки чужого хода не должны попадать в историю даже
+    /// до запуска reaper'а.
+    #[tokio::test]
+    async fn pending_turn_is_hidden_until_completed() {
+        let Some(db_url) = test_database_url() else {
+            return;
+        };
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let chat_id = db
+            .create_chat(99, "primary", &now_iso(), "system")
+            .await
+            .unwrap();
+
+        let msg = JsonMessageContent::new(
+            Roles::User,
+            ContentStruc::new(now_iso(), chat_id, 99, "orphan".into()),
+        );
+        let orphan_id = db.begin_turn(msg).await.unwrap();
+
+        let history = db
+            .export_chat_recent(chat_id, 50, Some(orphan_id))
+            .await
+            .unwrap();
+        let texts: Vec<String> = history
+            .iter()
+            .map(|m| {
+                serde_json::to_value(m).unwrap()["content"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "orphan"), "{texts:?}");
+
+        let history = db.export_chat_recent(chat_id, 50, None).await.unwrap();
+        let texts: Vec<String> = history
+            .iter()
+            .map(|m| {
+                serde_json::to_value(m).unwrap()["content"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert!(!texts.iter().any(|t| t == "orphan"), "{texts:?}");
+    }
+
+    /// Сквозной тест tool-loop: модель просит `echo`, ядро выполняет его и
+    /// возвращает результат модели, после чего она отвечает текстом.
+    #[tokio::test]
+    async fn tool_call_round_trip_with_mocked_upstream() {
+        let Some(db_url) = test_database_url() else {
+            return;
+        };
+
+        let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let seen = requests.clone();
+        let mock = Router::new().route(
+            "/v1/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let has_result = body["messages"]
+                        .as_array()
+                        .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
+                    seen.lock().unwrap().push(body);
+                    let reply = if has_result {
+                        serde_json::json!({
+                            "choices": [{"message": {"content": "done"},
+                                         "finish_reason": "stop"}]
+                        })
+                    } else {
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "echo",
+                                            "arguments": "{\"message\":\"hi\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        })
+                    };
+                    (StatusCode::OK, Json(reply))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let mut cfg = test_config(&format!("http://{addr}/v1/"));
+        cfg.agents
+            .get_mut("primary")
+            .unwrap()
+            .tools
+            .insert("echo".into(), ob_common::config::ToolRights::Approve);
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let state = AppState::with_tools(db, cfg, ToolRegistry::new());
+        let app = router(state);
+
+        let (status, json) = call(
+            app,
+            post_json("/v1/chat/new", r#"{"user_id":43,"message":"ping"}"#.into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["message"], "done");
+        assert_eq!(json["tools"][0]["call_id"], "call_1");
+        assert_eq!(json["tools"][0]["name"], "echo");
+        assert_eq!(json["tools"][0]["result"], r#"{"echo":"hi"}"#);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "model should be called twice");
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "echo");
+        let history = requests[1]["messages"].as_array().unwrap();
+        let roles: Vec<&str> = history
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        assert_eq!(history[2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(history[3]["tool_call_id"], "call_1");
+        assert_eq!(history[3]["content"], r#"{"echo":"hi"}"#);
+    }
+
+    #[tokio::test]
+    async fn streaming_with_tools_is_rejected_before_chat_creation() {
+        let mut cfg = test_config("http://127.0.0.1:1/");
+        cfg.agents
+            .get_mut("primary")
+            .unwrap()
+            .tools
+            .insert("echo".into(), ob_common::config::ToolRights::Approve);
+        let body = r#"{"user_id":1,"message":"hi"}"#;
+
+        // Ленивый пул на закрытом порту: если чат был бы создан, тест
+        // увидел бы ошибку БД вместо ожидаемого BadRequest.
+        for uri in ["/v1/chat/new?stream=true", "/v1/chat/new?stream=1"] {
+            let (status, json) =
+                call(app_with(cfg.clone()), post_json(uri, body.to_string())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not supported in streaming mode"),
+                "{json}"
+            );
+        }
+
+        // `"stream": true` в теле — тот же отказ.
+        let body = r#"{"user_id":1,"message":"hi","stream":true}"#;
+        let (status, json) = call(app_with(cfg), post_json("/v1/chat/new", body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    }
+
     #[test]
     fn request_timeout_follows_agent_config() {
         let cfg = test_config("http://127.0.0.1:1/");
         // 5 c из `test_config` + запас.
         assert_eq!(
-            request_timeout(&cfg),
-            Duration::from_secs(5) + REQUEST_TIMEOUT_SLACK
+            config::request_timeout(&cfg),
+            Duration::from_secs(5) + config::REQUEST_TIMEOUT_SLACK
         );
 
         // Отключённый агент на таймаут не влияет: включённых нет, значит
@@ -831,8 +1214,9 @@ mod tests {
         slow.agents.get_mut("primary").unwrap().timeout_secs = 900;
         slow.agents.get_mut("primary").unwrap().enabled = false;
         assert_eq!(
-            request_timeout(&slow),
-            Duration::from_secs(ob_common::config::DEFAULT_TIMEOUT_SECS) + REQUEST_TIMEOUT_SLACK
+            config::request_timeout(&slow),
+            Duration::from_secs(ob_common::config::DEFAULT_TIMEOUT_SECS)
+                + config::REQUEST_TIMEOUT_SLACK
         );
 
         // Максимум из нескольких включённых.
@@ -841,16 +1225,17 @@ mod tests {
         other.timeout_secs = 300;
         two.agents.insert("other".into(), other);
         assert_eq!(
-            request_timeout(&two),
-            Duration::from_secs(300) + REQUEST_TIMEOUT_SLACK
+            config::request_timeout(&two),
+            Duration::from_secs(300) + config::REQUEST_TIMEOUT_SLACK
         );
 
         // Без агентов — дефолт.
         let mut empty = test_config("http://127.0.0.1:1/");
         empty.agents.clear();
         assert_eq!(
-            request_timeout(&empty),
-            Duration::from_secs(ob_common::config::DEFAULT_TIMEOUT_SECS) + REQUEST_TIMEOUT_SLACK
+            config::request_timeout(&empty),
+            Duration::from_secs(ob_common::config::DEFAULT_TIMEOUT_SECS)
+                + config::REQUEST_TIMEOUT_SLACK
         );
     }
 
@@ -933,8 +1318,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // С токеном и живой БД медиа нет → 404.
-        let Ok(db_url) = std::env::var("OBSCAPE_TEST_DATABASE_URL") else {
-            eprintln!("OBSCAPE_TEST_DATABASE_URL is not set, skipping");
+        let Some(db_url) = test_database_url() else {
             return;
         };
         let db = Database::open_db(&db_url).await.expect("postgres");
@@ -1012,12 +1396,13 @@ mod tests {
             chat_id: 3,
             time: 42,
             message: "full".into(),
+            tools: Vec::new(),
             done: true,
         })
         .unwrap();
         assert_eq!(
             done,
-            serde_json::json!({"chat_id": 3, "time": 42, "message": "full", "done": true})
+            serde_json::json!({"chat_id": 3, "time": 42, "message": "full", "tools": [], "done": true})
         );
 
         let error = serde_json::to_value(StreamOut::Error {

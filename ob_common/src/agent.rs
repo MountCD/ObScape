@@ -1,5 +1,6 @@
 use crate::config::{AgentConfig, Backend, Config};
 use crate::database::{JsonMessageContent, JsonRequestMessage, LlmMessage, Roles, ToolCall};
+use crate::tools::registry::ToolSpec;
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::pin::Pin;
@@ -25,6 +26,8 @@ pub enum AgentError {
     NotFound(String),
     /// Невозможность использования агента, так как он выключен .
     Disabled(String),
+    /// Модель запросила инструмент, но ответ нельзя разобрать.
+    ToolCall(String),
 }
 
 impl std::fmt::Display for AgentError {
@@ -50,6 +53,7 @@ impl std::fmt::Display for AgentError {
             AgentError::Other(s) => write!(f, "{s}"),
             AgentError::NotFound(s) => write!(f, "No agents with that name: {s}"),
             AgentError::Disabled(s) => write!(f, "Agent '{s}' is disabled."),
+            AgentError::ToolCall(s) => write!(f, "invalid tool call: {s}"),
         }
     }
 }
@@ -75,6 +79,7 @@ impl From<serde_json::Error> for AgentError {
     }
 }
 
+#[derive(Debug)]
 pub enum LlmReply {
     Text(String),
     ToolCalls(Vec<ToolCall>),
@@ -94,12 +99,36 @@ pub async fn make_request_with(
     agent: &AgentConfig,
     history: &[JsonMessageContent],
 ) -> Result<String, AgentError> {
+    match make_reply_with_tools(http, cfg, agent, history, &[]).await? {
+        LlmReply::Text(text) => Ok(text),
+        LlmReply::ToolCalls(_) => Err(AgentError::ToolCall(
+            "model requested a tool call, but tools were not enabled".into(),
+        )),
+    }
+}
+
+/// Запрос к модели с объявлением инструментов. Возвращает либо текст,
+/// либо набор вызовов инструментов — вызывающая сторона решает, что делать.
+pub async fn make_reply_with_tools(
+    http: &Client,
+    cfg: &Config,
+    agent: &AgentConfig,
+    history: &[JsonMessageContent],
+    tools: &[ToolSpec],
+) -> Result<LlmReply, AgentError> {
     // История передаётся как есть: сообщение пользователя должно быть
     // уже добавлено в неё вызывающей стороной.
     let wire_history: Vec<LlmMessage> = history.iter().map(LlmMessage::from).collect();
+    if !tools.is_empty() && agent.backend != Backend::OpenAI {
+        return Err(AgentError::ToolCall(
+            "tools are supported only with the openai backend".into(),
+        ));
+    }
     match agent.backend {
-        Backend::OpenAI => make_openai_request(http, cfg, agent, wire_history).await,
-        Backend::Ollama => make_ollama_request(cfg, agent, wire_history).await,
+        Backend::OpenAI => make_openai_request(http, cfg, agent, wire_history, tools).await,
+        Backend::Ollama => make_ollama_request(cfg, agent, wire_history)
+            .await
+            .map(LlmReply::Text),
     }
 }
 
@@ -125,11 +154,33 @@ fn openai_body(
     agent: &AgentConfig,
     wire_history: Vec<LlmMessage>,
     stream: bool,
+    tools: &[ToolSpec],
 ) -> serde_json::Value {
-    serde_json::json!(JsonRequestMessage::new(
+    if tools.is_empty() {
+        return serde_json::json!(JsonRequestMessage::new(
+            agent.model_id.clone(),
+            wire_history,
+            stream
+        ));
+    }
+    let tools = tools
+        .iter()
+        .map(|spec| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                }
+            })
+        })
+        .collect();
+    serde_json::json!(JsonRequestMessage::with_tools(
         agent.model_id.clone(),
         wire_history,
-        stream
+        stream,
+        tools
     ))
 }
 
@@ -151,8 +202,9 @@ async fn make_openai_request(
     cfg: &Config,
     agent: &AgentConfig,
     wire_history: Vec<LlmMessage>,
-) -> Result<String, AgentError> {
-    let body = openai_body(agent, wire_history, false);
+    tools: &[ToolSpec],
+) -> Result<LlmReply, AgentError> {
+    let body = openai_body(agent, wire_history, false, tools);
     let response = openai_request(http, agent, &body).send().await?;
     let status = response.status();
     if !status.is_success() {
@@ -164,11 +216,11 @@ async fn make_openai_request(
         });
     }
     let response = response.json::<serde_json::Value>().await?;
-    parse_openai_response(&response)
+    parse_openai_reply(&response)
 }
 
-/// Разобрать ответ OpenAI completions, проверяя `content` и `finish_reason`.
-fn parse_openai_response(response: &serde_json::Value) -> Result<String, AgentError> {
+/// Разобрать ответ OpenAI completions: обычный текст или вызов инструментов.
+fn parse_openai_reply(response: &serde_json::Value) -> Result<LlmReply, AgentError> {
     let choice = response["choices"]
         .as_array()
         .and_then(|c| c.first())
@@ -176,7 +228,7 @@ fn parse_openai_response(response: &serde_json::Value) -> Result<String, AgentEr
 
     if let Some(finish_reason) = choice["finish_reason"].as_str() {
         match finish_reason {
-            "stop" => {}
+            "stop" | "tool_calls" => {}
             "length" | "content_filter" | "null" => {
                 return Err(AgentError::TruncatedResponse(finish_reason.to_string()));
             }
@@ -186,15 +238,44 @@ fn parse_openai_response(response: &serde_json::Value) -> Result<String, AgentEr
         }
     }
 
-    let content = choice["message"]["content"]
+    let message = &choice["message"];
+    if let Some(calls) = message["tool_calls"].as_array()
+        && !calls.is_empty()
+    {
+        let mut parsed = Vec::with_capacity(calls.len());
+        for call in calls {
+            let tool: ToolCall = serde_json::from_value(call.clone())
+                .map_err(|e| AgentError::ToolCall(e.to_string()))?;
+            if tool.kind != "function" || tool.function.name.trim().is_empty() {
+                return Err(AgentError::ToolCall(
+                    "tool call must be a non-empty `function`".into(),
+                ));
+            }
+            serde_json::from_str::<serde_json::Value>(&tool.function.arguments)
+                .map_err(|e| AgentError::ToolCall(format!("invalid tool arguments: {e}")))?;
+            parsed.push(tool);
+        }
+        return Ok(LlmReply::ToolCalls(parsed));
+    }
+
+    let content = message["content"]
         .as_str()
         .ok_or(AgentError::EmptyResponse)?;
-
     if content.is_empty() {
         return Err(AgentError::EmptyResponse);
     }
+    Ok(LlmReply::Text(content.to_string()))
+}
 
-    Ok(content.to_string())
+/// Обычный текстовый ответ — обёртка над [`parse_openai_reply`] для тестов.
+#[cfg(test)]
+fn parse_openai_response(response: &serde_json::Value) -> Result<String, AgentError> {
+    match parse_openai_reply(response)? {
+        LlmReply::Text(text) => Ok(text),
+        LlmReply::ToolCalls(_) => Err(AgentError::ToolCall(
+            "model requested tool calls in a text-only path".into(),
+        )),
+    }
 }
 
 /// OpenAI-совместимый стрим: SSE-чанки `data: {...}` до `data: [DONE]`.
@@ -208,7 +289,7 @@ async fn stream_openai(
     agent: &AgentConfig,
     wire_history: Vec<LlmMessage>,
 ) -> Result<DeltaStream, AgentError> {
-    let body = openai_body(agent, wire_history, true);
+    let body = openai_body(agent, wire_history, true, &[]);
     crate::vlog!(
         cfg,
         "openai stream request to {} model `{}`",
@@ -609,5 +690,84 @@ mod tests {
             parse_openai_response(&json_filter),
             Err(AgentError::TruncatedResponse(reason)) if reason == "content_filter"
         ));
+    }
+
+    #[test]
+    fn parses_tool_calls_with_null_content() {
+        let json = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "echo", "arguments": "{\"message\":\"hi\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        match parse_openai_reply(&json).unwrap() {
+            LlmReply::ToolCalls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "call_1");
+                assert_eq!(calls[0].function.name, "echo");
+                assert_eq!(calls[0].function.arguments, r#"{"message":"hi"}"#);
+            }
+            other => panic!("expected tool calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_tool_calls() {
+        let bad_name = serde_json::json!({
+            "choices": [{"message": {"content": null, "tool_calls": [{
+                "id": "call_1", "type": "other",
+                "function": {"name": "echo", "arguments": "{}"}
+            }]}}]
+        });
+        assert!(matches!(
+            parse_openai_reply(&bad_name),
+            Err(AgentError::ToolCall(_))
+        ));
+
+        let bad_args = serde_json::json!({
+            "choices": [{"message": {"content": null, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "echo", "arguments": "not json"}
+            }]}}]
+        });
+        assert!(matches!(
+            parse_openai_reply(&bad_args),
+            Err(AgentError::ToolCall(_))
+        ));
+    }
+
+    #[test]
+    fn openai_request_includes_tools_only_when_enabled() {
+        let history = vec![LlmMessage {
+            role: Roles::User,
+            content: Some("hi".into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        let plain =
+            serde_json::to_value(JsonRequestMessage::new("m".into(), history.clone(), false))
+                .unwrap();
+        assert!(plain.get("tools").is_none());
+
+        let spec = ToolSpec {
+            name: "time".into(),
+            description: "clock".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        let with_tools = serde_json::to_value(JsonRequestMessage::with_tools(
+            "m".into(),
+            history,
+            false,
+            vec![serde_json::to_value(&spec).unwrap()],
+        ))
+        .unwrap();
+        assert_eq!(with_tools["tools"][0]["name"], "time");
     }
 }

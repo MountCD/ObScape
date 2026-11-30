@@ -222,6 +222,11 @@ fn check_appliable(state: &ControlState, cfg: &Config) -> Result<(), String> {
     if cfg.database_url != current.database_url {
         return Err("database_url cannot be changed at runtime (restart required)".into());
     }
+    // MCP-серверы запускаются один раз при старте: смена манифеста
+    // потребовала бы перезапустить дочерние процессы.
+    if cfg.mcp_file != current.mcp_file {
+        return Err("mcp_file cannot be changed at runtime (restart required)".into());
+    }
     let new_bind = cfg
         .http_bind
         .as_deref()
@@ -452,6 +457,30 @@ tools = {}
         assert_eq!(state.assistant.config().shared_prompt, "shared v1");
         let on_disk = std::fs::read_to_string(&state.config_path).unwrap();
         assert!(on_disk.contains("shared v1"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn set_rejects_mcp_file_changes() {
+        let dir = TempDir::new();
+        let state = state_in(&dir);
+
+        // Дочерние MCP-процессы запускаются только при старте.
+        let new_cfg = BASE_CONFIG
+            .replace("shared v1", "shared v5")
+            .replace("mcp_file = \"mcp.json\"", "mcp_file = \"other-mcp.json\"");
+        let reply = cmd(
+            &state,
+            &json!({"cmd": "set", "config": new_cfg}).to_string(),
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("mcp_file cannot be changed"),
+            "{reply}"
+        );
+        assert_eq!(state.assistant.config().shared_prompt, "shared v1");
     }
 
     #[tokio::test]

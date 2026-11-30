@@ -65,7 +65,7 @@ data: {"delta":"one"}
 
 data: {"delta":" two"}
 
-data: {"chat_id":3,"time":1792487719,"message":"one two ...","done":true}
+data: {"chat_id":3,"time":1792487719,"message":"one two ...","tools":[],"done":true}
 ```
 
 An SSE keep-alive comment is sent every 15 s so proxies do not drop an idle stream. If the upstream fails *before* the stream starts, you get a normal JSON error with the matching status (`502` for LLM failures) — the stream only begins once the first bytes actually flow. If it breaks mid-stream, the stream emits `data: {"error":"..."}` and the user message is rolled back, exactly like the non-streaming path. Either way the assistant reply is written to the database **once, at the end**, not incrementally.
@@ -103,6 +103,47 @@ api_key = ""
 
 `timeout_secs` is per agent and applies to both backends.
 
+## Tools and MCP
+
+Non-streaming requests to OpenAI-compatible agents can call tools. The two built-ins are `time` (current UTC time) and `echo`; external tools come from an MCP server started over stdio at boot. Describe the servers in `mcp.json` next to `config.toml` (or point `mcp_file` elsewhere; relative paths are resolved from the config directory):
+
+```json
+{
+  "servers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"],
+      "env": {},
+      "cwd": null
+    }
+  }
+}
+```
+
+Each server is `initialize`d and its tools are registered as `<server>__<tool>` (for example `files__read_file`). A missing `mcp.json` just means no MCP tools; a broken one or a server that fails to start prevents the core from starting (`mcp_file` changes require a restart).
+
+Tools are opt-in per agent. Only `Approve` tools are advertised to the model and executed; `Ask` is rejected with an error result until an approval protocol exists, and anything absent (or `Deny`) is never run:
+
+```toml
+[agents.primary]
+tools = { echo = "Approve", time = "Deny", files__read_file = "Ask" }
+```
+
+A tool-enabled agent cannot use SSE (`400` before anything is stored), and Ollama agents with tools are rejected with a clear error. Each turn allows at most 4 model rounds and 8 tool calls per round, with a 30 s timeout and a 16 KiB cap per result. The JSON response reports what happened in `tools`:
+
+```json
+{
+  "chat_id": 3,
+  "time": 1792487719,
+  "message": "Here is the answer.",
+  "tools": [
+    {"call_id": "call_1", "name": "echo", "result": {"echo": "hi"}}
+  ]
+}
+```
+
+Failures (including `Deny`/`Ask`) instead produce `{"call_id":"...","name":"...","error":"..."}`. The call and its result are also written to the chat history so the model sees them on the next round; if the turn fails fatally, all of its messages are rolled back. MCP servers are trusted local processes — grant `Approve` only to tools you are willing to run unattended.
+
 ## Live config reload (Unix socket)
 The core keeps a Unix socket with `0600` rights — by default `~/.config/obscape/control.sock`, overridable with `control_socket` in `config.toml`. One JSON command per connection, one JSON line back:
 
@@ -113,7 +154,7 @@ The core keeps a Unix socket with `0600` rights — by default `~/.config/obscap
 {"cmd":"set","config":"<TOML>"} -> {"ok":true}   # write the file and apply it
 ```
 
-`set` and `reload` apply without a restart (handlers pick up the new snapshot on the next request), roll the file back if anything fails, and refuse changes to `database_url` / `http_bind` / `control_socket` — those need a restart. A `get` config echoes back masked secrets and is rejected as-is.
+`set` and `reload` apply without a restart (handlers pick up the new snapshot on the next request, including tool rights), roll the file back if anything fails, and refuse changes to `database_url` / `http_bind` / `control_socket` / `mcp_file` — those need a restart. A `get` config echoes back masked secrets and is rejected as-is.
 
 ```bash
 python3 -c "

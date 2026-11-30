@@ -1,6 +1,8 @@
 use ob_common::{
     config::{self, format_conf_path},
     database,
+    mcp::{McpManager, McpManifest},
+    tools::registry::ToolRegistry,
 };
 use ob_lib::{Assistant, ObScapeError};
 pub mod control;
@@ -71,6 +73,31 @@ async fn main() {
         return;
     }
 
+    // MCP-серверы запускаются до HTTP: конфиг с нерабочим сервером
+    // считается ошибкой запуска, а не «тихо работаем без инструментов».
+    let mcp_path = cfg.mcp_path(std::path::Path::new(&conf_path));
+    let manifest = match McpManifest::load(&mcp_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("failed to load MCP file: {e}");
+            std::process::exit(2);
+        }
+    };
+    let mut registry = ToolRegistry::new();
+    let mcp_manager = match McpManager::connect(&manifest, &mut registry, cfg.verbose).await {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("failed to start MCP servers: {e}");
+            std::process::exit(4);
+        }
+    };
+    ob_common::vlog!(
+        &cfg,
+        "MCP: {} servers, {} tools registered",
+        manifest.servers.len(),
+        registry.list().len()
+    );
+
     // Логи в stderr всегда: ошибки и 5xx — на info, в verbose — каждый
     // запрос (tower_http=debug). RUST_LOG переопределяет фильтр целиком.
     let default_filter = if cfg.verbose {
@@ -100,6 +127,16 @@ async fn main() {
         }
     };
 
+    // Ходы, прерванные прошлым процессом (или отменённые клиентом), не должны
+    // оставаться pending навсегда. Запас поверх бюджета запроса защищает ещё
+    // живой ход в другом экземпляре сервера.
+    let stale_budget = config::request_timeout(&cfg) + config::STALE_TURN_MARGIN;
+    match db.fail_stale_turns(stale_budget).await {
+        Ok(0) => {}
+        Ok(n) => ob_common::vlog!(&cfg, "marked {n} stale turns as failed"),
+        Err(e) => ob_common::vlog!(&cfg, "failed to reap stale turns: {e}"),
+    }
+
     // 3-4. Запускаем ядро на порту и слушаем запросы.
     let bind_addr = cfg
         .http_bind
@@ -124,7 +161,7 @@ async fn main() {
             .unwrap_or_else(|| format!("{conf_path}/control.sock")),
     );
 
-    let state = server::AppState::new(db, cfg);
+    let state = server::AppState::with_tools(db, cfg, registry);
     let control_state = control::ControlState {
         assistant: state.assistant.clone(),
         overrides: overrides.clone(),
@@ -140,6 +177,7 @@ async fn main() {
                 "failed to bind control socket {}: {e}",
                 control_path.display()
             );
+            mcp_manager.shutdown().await;
             std::process::exit(6);
         }
     };
@@ -159,6 +197,7 @@ async fn main() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("failed to bind {bind_addr}: {e}");
+            mcp_manager.shutdown().await;
             std::process::exit(4);
         }
     };
@@ -166,6 +205,9 @@ async fn main() {
     let server_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
+
+    // Дочерние MCP-серверы не должны остаться после остановки ядра.
+    mcp_manager.shutdown().await;
 
     // Убираем за собой сокет, чтобы следующий запуск не спотыкался
     // о файл от остановленного процесса.

@@ -1,14 +1,90 @@
 pub use ob_common;
-use ob_common::agent;
-use ob_common::agent::DeltaStream;
-use ob_common::config::Config;
-use ob_common::database::{ContentStruc, Database, JsonMessageContent, Roles};
+use ob_common::agent::{self, DeltaStream, LlmReply};
+use ob_common::config::{Config, ToolRights};
+use ob_common::database::{ContentStruc, Database, JsonMessageContent, Roles, ToolCall};
 use ob_common::time::now_iso;
+use ob_common::tools::executor::{ToolInvocation, ToolOutcome};
+use ob_common::tools::registry::ToolRegistry;
+use ob_common::tools::tool::ToolError;
 use ob_common::vision::{StoredMedia, VisionStore};
 use ob_common::vlog;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_stream::Stream;
+
+/// Сколько раз за один запрос можно вернуться к модели после вызовов инструментов.
+const MAX_TOOL_ROUNDS: usize = 4;
+/// Сколько инструментов можно вызвать за один раунд.
+const MAX_TOOL_CALLS_PER_ROUND: usize = 8;
+/// Результат инструмента обрезается, чтобы не раздувать историю чата.
+const MAX_TOOL_RESULT_CHARS: usize = 16 * 1024;
+
+/// Локальные блокировки по чатам: в одном процессе одновременно идёт
+/// не более одного хода на `chat_id`. Карта живёт в `std::sync::Mutex` только
+/// на время поиска записи — сам `.await` происходит под tokio-мьютексом.
+struct ChatLocks {
+    inner: StdMutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
+}
+
+impl ChatLocks {
+    fn new() -> Self {
+        Self {
+            inner: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn entry(&self, chat_id: i64) -> Arc<AsyncMutex<()>> {
+        self.inner
+            .lock()
+            .expect("chat lock map poisoned")
+            .entry(chat_id)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    async fn lock(self: &Arc<Self>, chat_id: i64) -> ChatLock {
+        let entry = self.entry(chat_id);
+        // `OwnedMutexGuard` можно перенести в SSE-генератор: блокировка
+        // держится до конца стрима и снимается при отмене потока.
+        let guard = entry.clone().lock_owned().await;
+        ChatLock {
+            chat_id,
+            locks: self.clone(),
+            entry,
+            _guard: guard,
+        }
+    }
+
+    /// Удалить запись, когда последний её обладатель отпустил блокировку.
+    fn release(&self, chat_id: i64, entry: &Arc<AsyncMutex<()>>) {
+        let mut map = self.inner.lock().expect("chat lock map poisoned");
+        let last_owner = map
+            .get(&chat_id)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+            // карта + `ChatLock.entry` + Arc внутри OwnedMutexGuard
+            && Arc::strong_count(entry) <= 3;
+        if last_owner {
+            map.remove(&chat_id);
+        }
+    }
+}
+
+/// Guard одного хода. `Drop` снимает блокировку и подчищает карту.
+struct ChatLock {
+    chat_id: i64,
+    locks: Arc<ChatLocks>,
+    entry: Arc<AsyncMutex<()>>,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl Drop for ChatLock {
+    fn drop(&mut self) {
+        self.locks.release(self.chat_id, &self.entry);
+    }
+}
 
 #[derive(Debug)]
 pub enum ObScapeError {
@@ -62,12 +138,22 @@ pub enum StreamEvent {
     Done(StreamOut),
 }
 
+/// Итог одного запроса к ассистенту: текст модели и всё, что успели
+/// выполнить инструменты за этот ход.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub message: String,
+    pub tools: Vec<ToolOutcome>,
+}
+
 /// Итог завершённого стрима — то же, что отдаёт не-стриминговый путь.
+/// Инструменты в стриме недоступны, поэтому `tools` всегда пуст.
 #[derive(Debug, Clone)]
 pub struct StreamOut {
     pub chat_id: i64,
     pub time: i64,
     pub message: String,
+    pub tools: Vec<ToolOutcome>,
 }
 
 /// Поток событий стриминга, каким его отдаёт [`ob_lib::Assistant`].
@@ -82,6 +168,10 @@ pub struct Assistant {
     http: Arc<reqwest::Client>,
     /// Кэш картинок: временные чаты (`save_media = false`) живут здесь.
     media: VisionStore,
+    /// Все доступные инструменты (встроенные + MCP).
+    tools: Arc<ToolRegistry>,
+    /// Сериализация ходов по чату (один процесс).
+    chat_locks: Arc<ChatLocks>,
 }
 
 impl Assistant {
@@ -89,8 +179,22 @@ impl Assistant {
         Self::with_media_store(db, cfg, VisionStore::default())
     }
 
+    /// Как [`Assistant::new`], но с реестром инструментов из `mcp.json`.
+    pub fn with_tools(db: Database, cfg: Config, tools: ToolRegistry) -> Self {
+        Self::with_media_and_tools(db, cfg, VisionStore::default(), tools)
+    }
+
     /// Как [`Assistant::new`], но с явным кэшем медиа (нужно тестам).
     pub fn with_media_store(db: Database, cfg: Config, media: VisionStore) -> Self {
+        Self::with_media_and_tools(db, cfg, media, ToolRegistry::new())
+    }
+
+    fn with_media_and_tools(
+        db: Database,
+        cfg: Config,
+        media: VisionStore,
+        tools: ToolRegistry,
+    ) -> Self {
         // Общий таймаут запроса задаётся per-agent в `make_request_with`;
         // здесь — страховочный дефолт и таймаут на установку соединения.
         let http = reqwest::Client::builder()
@@ -105,6 +209,8 @@ impl Assistant {
             cfg: RwLock::new(Arc::new(cfg)),
             http: Arc::new(http),
             media,
+            tools: Arc::new(tools),
+            chat_locks: Arc::new(ChatLocks::new()),
         }
     }
 
@@ -145,7 +251,7 @@ impl Assistant {
         message: String,
         agent: Option<String>,
         media: Vec<MediaInput>,
-    ) -> Result<(i64, String), ObScapeError> {
+    ) -> Result<(i64, Reply), ObScapeError> {
         let cfg = self.config();
         let a_cfg = self.prepare_agent(&cfg, agent)?;
 
@@ -162,8 +268,12 @@ impl Assistant {
         let chat_id = res_chat.map_err(ObScapeError::Db)?;
         vlog!(&cfg, "chat {chat_id} created for agent `{}`", a_cfg.name());
 
+        // Чат уже имеет уникальный id, поэтому блокировку берём только для
+        // первого хода; публичный `send_message` здесь не вызываем, иначе
+        // получим повторный захват того же mutex.
+        let _lock = self.chat_locks.lock(chat_id).await;
         let reply = self
-            .send_message(user_id, chat_id, message, media)
+            .send_message_inner(user_id, chat_id, message, media)
             .await
             .map_err(|e| self.with_chat_hint(e))?;
         Ok((chat_id, reply))
@@ -180,6 +290,9 @@ impl Assistant {
     ) -> Result<ChatStream, ObScapeError> {
         let cfg = self.config();
         let a_cfg = self.prepare_agent(&cfg, agent)?;
+        // Инструменты в SSE пока не поддерживаются — отказываем до того,
+        // как в БД останется пустой чат.
+        self.reject_stream_tools(&cfg, &a_cfg)?;
 
         let now = now_iso();
         let sys_prompt = a_cfg.cfg.merge_config(&cfg.shared_prompt);
@@ -192,7 +305,8 @@ impl Assistant {
         let chat_id = res_chat.map_err(ObScapeError::Db)?;
         vlog!(&cfg, "chat {chat_id} created for agent `{}`", a_cfg.name());
 
-        self.send_message_stream(user_id, chat_id, message, media)
+        let lock = self.chat_locks.lock(chat_id).await;
+        self.send_message_stream_inner(user_id, chat_id, message, media, lock)
             .await
             .map_err(|e| self.with_chat_hint(e))
     }
@@ -205,39 +319,46 @@ impl Assistant {
         chat_id: i64,
         message: String,
         media: Vec<MediaInput>,
-    ) -> Result<String, ObScapeError> {
+    ) -> Result<Reply, ObScapeError> {
+        let _lock = self.chat_locks.lock(chat_id).await;
+        self.send_message_inner(user_id, chat_id, message, media)
+            .await
+    }
+
+    /// Ход без захвата блокировки: вызывается только из публичных обёрток.
+    async fn send_message_inner(
+        &self,
+        user_id: i64,
+        chat_id: i64,
+        message: String,
+        media: Vec<MediaInput>,
+    ) -> Result<Reply, ObScapeError> {
         let cfg = self.config();
         vlog!(
             &cfg,
             "processing message for user {user_id}, chat {chat_id}"
         );
+        self.reap_stale_turns(&cfg).await;
         let a_cfg = self.agent_for_chat(&cfg, chat_id, user_id).await?;
 
-        // 1. Save user message (с картинками — если просили их сохранить).
-        let (user_msg_id, stored) = self
+        // Пользовательская реплика и все строки хода живут в состоянии
+        // `pending`, пока не зафиксируется ответ модели.
+        let turn_id = self
             .save_user_message(&cfg, chat_id, user_id, &message, media)
             .await?;
 
-        // 2. Get history and call LLM. Если модель не ответила — убираем
-        //    только что сохранённую реплику, чтобы повтор запроса не дал
-        //    двух `user` подряд в истории.
-        let reply = match self.request_reply(&cfg, chat_id, &a_cfg).await {
-            Ok(r) => r,
-            Err(e) => {
-                if let Err(del) = self.db.delete_message(user_msg_id).await {
-                    vlog!(
-                        &cfg,
-                        "failed to roll back user message {user_msg_id}: {del}"
-                    );
-                }
-                return Err(e);
-            }
-        };
-        let _ = stored;
-
-        // 3. Save assistant reply
-        self.save_assistant_message(&cfg, chat_id, user_id, reply)
+        match self
+            .request_reply(&cfg, chat_id, user_id, turn_id, &a_cfg)
             .await
+        {
+            Ok(reply) => Ok(reply),
+            Err(e) => {
+                if let Err(del) = self.db.delete_turn(turn_id).await {
+                    vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
+                }
+                Err(e)
+            }
+        }
     }
 
     /// То же, что [`Assistant::send_message`], но ответ отдаётся потоком.
@@ -248,40 +369,71 @@ impl Assistant {
         message: String,
         media: Vec<MediaInput>,
     ) -> Result<ChatStream, ObScapeError> {
+        let lock = self.chat_locks.lock(chat_id).await;
+        self.send_message_stream_inner(user_id, chat_id, message, media, lock)
+            .await
+    }
+
+    /// Подготовка SSE с уже захваченной блокировкой чата. Guard уходит в
+    /// поток, поэтому следующий ход этого чата начнётся только после `Done`
+    /// или обрыва текущего стрима.
+    async fn send_message_stream_inner(
+        &self,
+        user_id: i64,
+        chat_id: i64,
+        message: String,
+        media: Vec<MediaInput>,
+        lock: ChatLock,
+    ) -> Result<ChatStream, ObScapeError> {
         let cfg = self.config();
         vlog!(&cfg, "streaming message for user {user_id}, chat {chat_id}");
+        self.reap_stale_turns(&cfg).await;
         let a_cfg = self.agent_for_chat(&cfg, chat_id, user_id).await?;
-        let (user_msg_id, _) = self
+        self.reject_stream_tools(&cfg, &a_cfg)?;
+        let turn_id = self
             .save_user_message(&cfg, chat_id, user_id, &message, media)
             .await?;
 
         let history = ob_common::vdbg!(
             &cfg,
-            self.db.export_chat_recent(chat_id, cfg.history_limit).await
+            self.db
+                .export_chat_recent(chat_id, cfg.history_limit, Some(turn_id))
+                .await
         )
         .map_err(ObScapeError::Db)?;
 
         // Ошибка установления соединения — отдаём сразу, чтобы хэндлер
         // успел ответить корректным HTTP-статусом, а не начатым потоком.
-        let deltas = agent::make_stream_request(&self.http, &cfg, &a_cfg.cfg, &history)
-            .await
-            .map_err(|e| {
-                // Соединения нет — реплика пользователя не должна остаться.
-                let db = self.db.clone();
-                let cfg2 = cfg.clone();
-                tokio::spawn(async move {
-                    if let Err(del) = db.delete_message(user_msg_id).await {
-                        vlog!(
-                            &cfg2,
-                            "failed to roll back user message {user_msg_id}: {del}"
-                        );
-                    }
-                });
-                ObScapeError::Llm(e)
-            })?;
+        let deltas = match agent::make_stream_request(&self.http, &cfg, &a_cfg.cfg, &history).await
+        {
+            Ok(deltas) => deltas,
+            Err(e) => {
+                if let Err(del) = self.db.delete_turn(turn_id).await {
+                    vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
+                }
+                return Err(ObScapeError::Llm(e));
+            }
+        };
 
-        let s = stream_events(deltas, self.db.clone(), cfg, chat_id, user_id, user_msg_id);
+        let s = stream_events(
+            deltas,
+            self.db.clone(),
+            cfg,
+            chat_id,
+            user_id,
+            turn_id,
+            lock,
+        );
         Ok(Box::pin(s))
+    }
+
+    /// Ленивая уборка ходов, прерванных отменой future или рестартом.
+    async fn reap_stale_turns(&self, cfg: &Config) {
+        let max_age =
+            ob_common::config::request_timeout(cfg) + ob_common::config::STALE_TURN_MARGIN;
+        if let Err(e) = self.db.fail_stale_turns(max_age).await {
+            vlog!(cfg, "failed to reap stale turns: {e}");
+        }
     }
 
     /// Определить агента для нового чата: либо указанного, либо `main`.
@@ -327,7 +479,7 @@ impl Assistant {
         user_id: i64,
         message: &str,
         media: Vec<MediaInput>,
-    ) -> Result<(i64, Vec<StoredMedia>), ObScapeError> {
+    ) -> Result<i64, ObScapeError> {
         let mut stored = Vec::new();
         for m in &media {
             self.media
@@ -345,30 +497,52 @@ impl Assistant {
         let now = now_iso();
         let msg = JsonMessageContent::new(
             Roles::User,
-            ContentStruc::new(now, chat_id, user_id, message.to_string())
-                .with_media(stored.clone()),
+            ContentStruc::new(now, chat_id, user_id, message.to_string()).with_media(stored),
         );
-        let res = self.db.add_message(msg).await;
-        let id = ob_common::vdbg!(&cfg, res).map_err(ObScapeError::Db)?;
-        Ok((id, stored))
+        let res = self.db.begin_turn(msg).await;
+        ob_common::vdbg!(&cfg, res).map_err(ObScapeError::Db)
     }
 
-    /// Сохранить ответ ассистента и вернуть его текст.
+    /// Сохранить ответ ассистента внутри хода, вернуть id строки.
     async fn save_assistant_message(
         &self,
         cfg: &Config,
         chat_id: i64,
         user_id: i64,
+        turn_id: i64,
         reply: String,
-    ) -> Result<String, ObScapeError> {
+    ) -> Result<i64, ObScapeError> {
         let reply_time = now_iso();
         let msg = JsonMessageContent::new(
             Roles::Assistant,
-            ContentStruc::new(reply_time, chat_id, user_id, reply.clone()),
+            ContentStruc::new(reply_time, chat_id, user_id, reply),
         );
-        let res = self.db.add_message(msg).await;
-        ob_common::vdbg!(&cfg, res).map_err(ObScapeError::Db)?;
-        Ok(reply)
+        let res = self.db.add_turn_message(msg, turn_id).await;
+        ob_common::vdbg!(&cfg, res).map_err(ObScapeError::Db)
+    }
+
+    /// Зафиксировать успешный ход: его строки становятся частью истории.
+    async fn complete_turn(&self, turn_id: i64) -> Result<(), ObScapeError> {
+        self.db
+            .complete_turn(turn_id)
+            .await
+            .map_err(ObScapeError::Db)
+    }
+
+    /// Инструменты доступны только в не-стриминговом режиме: SSE пока
+    /// умеет отдавать лишь дельты текста.
+    fn reject_stream_tools(&self, cfg: &Config, a_cfg: &NamedAgent) -> Result<(), ObScapeError> {
+        if self.tools.has_allowed(&a_cfg.cfg) {
+            vlog!(
+                cfg,
+                "streaming rejected for agent `{}`: tools are enabled",
+                a_cfg.name()
+            );
+            return Err(ObScapeError::BadRequest(
+                "tool calls are not supported in streaming mode; use a non-stream request".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Добавить к ошибке подсказку, если чат уже создан, но сообщение
@@ -377,34 +551,198 @@ impl Assistant {
         e
     }
 
-    /// История чата → апстрим. Вынесено, чтобы `send_message` мог
-    /// откатить реплику пользователя при любой ошибке этого шага.
-    /// `cfg` — снимок, с которым работает весь `send_message`.
+    /// История чата → модель → инструменты → модель, пока не придёт текст.
+    /// Все новые строки помечаются `turn_id` и фиксируются только при успехе.
     async fn request_reply(
         &self,
         cfg: &Config,
         chat_id: i64,
+        user_id: i64,
+        turn_id: i64,
         a_cfg: &NamedAgent,
-    ) -> Result<String, ObScapeError> {
-        let res_history = ob_common::vdbg!(
+    ) -> Result<Reply, ObScapeError> {
+        let specs = self.tools.specs_for(&a_cfg.cfg);
+        if specs.is_empty() {
+            let history = self.export_history(cfg, chat_id, turn_id).await?;
+            let text = agent::make_request_with(&self.http, cfg, &a_cfg.cfg, &history)
+                .await
+                .map_err(ObScapeError::Llm)?;
+            self.save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
+                .await?;
+            self.complete_turn(turn_id).await?;
+            return Ok(Reply {
+                message: text,
+                tools: Vec::new(),
+            });
+        }
+
+        let mut outcomes = Vec::new();
+        for _ in 0..MAX_TOOL_ROUNDS {
+            let history = self.export_history(cfg, chat_id, turn_id).await?;
+            let reply = agent::make_reply_with_tools(&self.http, cfg, &a_cfg.cfg, &history, &specs)
+                .await
+                .map_err(ObScapeError::Llm)?;
+            match reply {
+                LlmReply::Text(text) => {
+                    self.save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
+                        .await?;
+                    self.complete_turn(turn_id).await?;
+                    return Ok(Reply {
+                        message: text,
+                        tools: outcomes,
+                    });
+                }
+                LlmReply::ToolCalls(calls) => {
+                    let mut turn = ToolTurn {
+                        cfg,
+                        chat_id,
+                        user_id,
+                        turn_id,
+                        agent_cfg: &a_cfg.cfg,
+                        outcomes: &mut outcomes,
+                    };
+                    self.apply_tool_calls(&mut turn, calls).await?;
+                }
+            }
+        }
+        Err(ObScapeError::BadRequest(format!(
+            "tool call limit exceeded ({MAX_TOOL_ROUNDS} rounds)"
+        )))
+    }
+
+    async fn export_history(
+        &self,
+        cfg: &Config,
+        chat_id: i64,
+        turn_id: i64,
+    ) -> Result<Vec<JsonMessageContent>, ObScapeError> {
+        ob_common::vdbg!(
             cfg,
-            self.db.export_chat_recent(chat_id, cfg.history_limit).await
+            self.db
+                .export_chat_recent(chat_id, cfg.history_limit, Some(turn_id))
+                .await
+        )
+        .map_err(ObScapeError::Db)
+    }
+
+    /// Сохранить вызовы ассистента, выполнить их (с учётом прав) и
+    /// записать результаты в историю — следующий запрос увидит их.
+    /// Возвращает ошибку до самого первого вызова, если модель запросила
+    /// слишком много инструментов: часть результатов не должна попасть
+    /// в историю.
+    async fn apply_tool_calls(
+        &self,
+        turn: &mut ToolTurn<'_>,
+        calls: Vec<ToolCall>,
+    ) -> Result<(), ObScapeError> {
+        if calls.len() > MAX_TOOL_CALLS_PER_ROUND {
+            return Err(ObScapeError::BadRequest(format!(
+                "too many tool calls in one response (max {MAX_TOOL_CALLS_PER_ROUND})"
+            )));
+        }
+        let calls_msg = JsonMessageContent::new(
+            Roles::Assistant,
+            ContentStruc::assistant_tool_calls(
+                now_iso(),
+                turn.chat_id,
+                turn.user_id,
+                calls.clone(),
+            ),
         );
-        let history = res_history.map_err(ObScapeError::Db)?;
-        agent::make_request_with(&self.http, cfg, &a_cfg.cfg, &history)
+        self.db
+            .add_turn_message(calls_msg, turn.turn_id)
             .await
-            .map_err(ObScapeError::Llm)
+            .map_err(ObScapeError::Db)?;
+
+        for call in calls {
+            let arguments: Value =
+                serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+            let invocation =
+                ToolInvocation::new(call.id.clone(), call.function.name.clone(), arguments);
+            let (result_text, outcome) = self
+                .execute_tool(turn.cfg, turn.agent_cfg, &invocation)
+                .await;
+            turn.outcomes.push(outcome);
+            let result_msg = JsonMessageContent::new(
+                Roles::Tool,
+                ContentStruc::tool_result(
+                    now_iso(),
+                    turn.chat_id,
+                    turn.user_id,
+                    call.id,
+                    result_text,
+                ),
+            );
+            self.db
+                .add_turn_message(result_msg, turn.turn_id)
+                .await
+                .map_err(ObScapeError::Db)?;
+        }
+        Ok(())
     }
 
-    pub fn check_tools_call() {
-        todo!()
+    /// Права проверяются здесь, а не в реестре: реестр знает только, как
+    /// выполнить инструмент, а политика живёт в конфиге агента.
+    async fn execute_tool(
+        &self,
+        cfg: &Config,
+        agent_cfg: &ob_common::config::AgentConfig,
+        invocation: &ToolInvocation,
+    ) -> (String, ToolOutcome) {
+        let result = match self.tools.rights_for(agent_cfg, &invocation.name) {
+            ToolRights::Approve => {
+                self.tools
+                    .call(&invocation.name, invocation.arguments.clone())
+                    .await
+            }
+            ToolRights::Ask => Err(ToolError::ApprovalRequired),
+            ToolRights::Deny => Err(ToolError::Denied),
+        };
+        match result {
+            // В API и в истории уходит одна и та же урезанная строка:
+            // иначе клиент видит результат, о котором модель не знает.
+            Ok(value) => {
+                let text = truncate_chars(value.to_string());
+                (
+                    text.clone(),
+                    ToolOutcome::ok(
+                        invocation.id.clone(),
+                        invocation.name.clone(),
+                        Value::String(text),
+                    ),
+                )
+            }
+            Err(e) => {
+                vlog!(cfg, "tool `{}` failed: {e}", invocation.name);
+                let text = truncate_chars(e.to_string());
+                (
+                    text.clone(),
+                    ToolOutcome::failed(invocation.id.clone(), invocation.name.clone(), text),
+                )
+            }
+        }
     }
+}
 
-    /// Заготовка под вызов инструментов: ещё не подключена к обработчикам.
-    #[allow(dead_code)]
-    async fn use_tool() {
-        todo!()
+fn truncate_chars(text: String) -> String {
+    if text.chars().count() <= MAX_TOOL_RESULT_CHARS {
+        return text;
     }
+    let mut truncated: String = text.chars().take(MAX_TOOL_RESULT_CHARS).collect();
+    truncated.push_str("... (truncated)");
+    truncated
+}
+
+/// Контекст одного хода с инструментами: всё, что нужно `apply_tool_calls`,
+/// чтобы не тащить семь аргументов через вызов.
+struct ToolTurn<'a> {
+    cfg: &'a Config,
+    chat_id: i64,
+    user_id: i64,
+    turn_id: i64,
+    agent_cfg: &'a ob_common::config::AgentConfig,
+    /// Что показать клиенту в поле `tools` ответа.
+    outcomes: &'a mut Vec<ToolOutcome>,
 }
 
 /// Агент вместе с его именем в конфиге (нужно для записи в `chats`).
@@ -423,19 +761,21 @@ impl NamedAgent {
 /// как есть, а по завершении (или обрыве) один раз пишем в БД итоговое
 /// сообщение ассистента.
 ///
-/// Сохранение сделано прямо в генераторе, а не через `Drop`: тогда
-/// факт записи виден по `Done`, а обрыв клиента оставляет только реплику
-/// пользователя (роллбэк — как в не-стриминговом пути).
+/// Guard чата живёт внутри генератора, поэтому следующий ход того же чата
+/// не начнётся, пока стрим не завершится или не будет отменён. Сохранение
+/// сделано прямо в генераторе, а не через `Drop`: факт записи виден по `Done`.
 fn stream_events(
     deltas: DeltaStream,
     db: Arc<Database>,
     cfg: Arc<Config>,
     chat_id: i64,
     user_id: i64,
-    user_msg_id: i64,
+    turn_id: i64,
+    lock: ChatLock,
 ) -> impl Stream<Item = StreamEvent> + Send {
     async_stream::stream! {
         use futures_util::StreamExt;
+        let _lock = lock; // удерживаем блокировку чата до конца потока
         let mut deltas = deltas;
         let mut full = String::new();
         let mut failed: Option<String> = None;
@@ -454,10 +794,10 @@ fn stream_events(
         }
 
         if let Some(err) = failed {
-            // Модель оборвалась: убираем реплику пользователя, чтобы
-            // повтор не дал двух `user` подряд, и сообщаем об ошибке.
-            if let Err(del) = db.delete_message(user_msg_id).await {
-                vlog!(&cfg, "failed to roll back user message {user_msg_id}: {del}");
+            // Модель оборвалась: удаляем весь ход, чтобы повтор не дал
+            // двух `user` подряд, и сообщаем об ошибке.
+            if let Err(del) = db.delete_turn(turn_id).await {
+                vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
             }
             yield StreamEvent::Delta(format!("\u{0}error: {err}"));
             return;
@@ -468,8 +808,19 @@ fn stream_events(
             Roles::Assistant,
             ContentStruc::new(time, chat_id, user_id, full.clone()),
         );
-        if let Err(e) = db.add_message(msg).await {
+        if let Err(e) = db.add_turn_message(msg, turn_id).await {
             vlog!(&cfg, "failed to save assistant message: {e}");
+            if let Err(del) = db.delete_turn(turn_id).await {
+                vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
+            }
+            yield StreamEvent::Delta(format!("\u{0}error: db error: {e}"));
+            return;
+        }
+        if let Err(e) = db.complete_turn(turn_id).await {
+            vlog!(&cfg, "failed to complete turn {turn_id}: {e}");
+            if let Err(del) = db.delete_turn(turn_id).await {
+                vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
+            }
             yield StreamEvent::Delta(format!("\u{0}error: db error: {e}"));
             return;
         }
@@ -478,6 +829,117 @@ fn stream_events(
             chat_id,
             time: ob_common::time::unix_secs(),
             message: full,
+            tools: Vec::new(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ob_common::config::{AgentConfig, Backend};
+    use std::collections::HashMap;
+
+    fn agent(rights: &[(&str, ToolRights)]) -> AgentConfig {
+        AgentConfig {
+            enabled: true,
+            main: true,
+            backend: Backend::OpenAI,
+            model_id: "m".into(),
+            api_url: "http://127.0.0.1:1/".into(),
+            api_key: "k".into(),
+            personality_prompt: "p".into(),
+            timeout_secs: 5,
+            tools: rights
+                .iter()
+                .map(|(n, r)| ((*n).to_string(), *r))
+                .collect::<HashMap<_, _>>(),
+        }
+    }
+
+    fn config(agent_cfg: AgentConfig) -> Config {
+        Config {
+            autogenerated: false,
+            database_url: "postgres://u:p@127.0.0.1:1/db".into(),
+            http_bind: None,
+            verbose: false,
+            shared_prompt: String::new(),
+            history_limit: 50,
+            api_token: None,
+            control_socket: None,
+            mcp_file: "mcp.json".into(),
+            agents: HashMap::from([("primary".to_string(), agent_cfg)]),
+        }
+    }
+
+    fn assistant(agent_cfg: &AgentConfig) -> Assistant {
+        let db = Database::connect_lazy("postgres://u:p@127.0.0.1:1/db").unwrap();
+        Assistant::with_tools(db, config(agent_cfg.clone()), ToolRegistry::new())
+    }
+
+    #[tokio::test]
+    async fn approved_tool_is_executed() {
+        let agent_cfg = agent(&[("echo", ToolRights::Approve)]);
+        let assistant = assistant(&agent_cfg);
+        let invocation = ToolInvocation::new(
+            "call_1".into(),
+            "echo".into(),
+            serde_json::json!({"message": "hi"}),
+        );
+        let (text, outcome) = assistant
+            .execute_tool(&assistant.config(), &agent_cfg, &invocation)
+            .await;
+        assert_eq!(text, r#"{"echo":"hi"}"#);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.result, Some(Value::String(text)));
+        assert_eq!(outcome.call_id, "call_1");
+    }
+
+    #[tokio::test]
+    async fn denied_and_ask_tools_are_not_executed() {
+        let agent_cfg = agent(&[("echo", ToolRights::Ask)]);
+        let assistant = assistant(&agent_cfg);
+        let invocation = ToolInvocation::new(
+            "call_2".into(),
+            "echo".into(),
+            serde_json::json!({"message": "secret"}),
+        );
+        let (_, outcome) = assistant
+            .execute_tool(&assistant.config(), &agent_cfg, &invocation)
+            .await;
+        assert!(outcome.error.as_deref().unwrap().contains("approval"));
+        assert_eq!(outcome.result, None);
+
+        let mut denied = agent_cfg.clone();
+        denied.tools.insert("echo".into(), ToolRights::Deny);
+        let (_, outcome) = assistant
+            .execute_tool(&assistant.config(), &denied, &invocation)
+            .await;
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("tool call denied by agent policy")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_tool_returns_error() {
+        let agent_cfg = agent(&[("missing", ToolRights::Approve)]);
+        let assistant = assistant(&agent_cfg);
+        let invocation =
+            ToolInvocation::new("call_3".into(), "missing".into(), serde_json::json!({}));
+        let (_, outcome) = assistant
+            .execute_tool(&assistant.config(), &agent_cfg, &invocation)
+            .await;
+        assert!(outcome.error.as_deref().unwrap().contains("not found"));
+    }
+
+    #[test]
+    fn long_tool_result_is_truncated() {
+        let text = truncate_chars("я".repeat(20_000));
+        assert_eq!(
+            text.chars().count(),
+            MAX_TOOL_RESULT_CHARS + "... (truncated)".chars().count()
+        );
+        assert!(text.ends_with("... (truncated)"));
     }
 }

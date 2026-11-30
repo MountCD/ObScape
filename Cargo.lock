@@ -1290,6 +1290,7 @@ dependencies = [
  "futures-util",
  "ob_common",
  "reqwest 0.13.5",
+ "serde_json",
  "sqlx",
  "tokio",
  "tokio-stream",
