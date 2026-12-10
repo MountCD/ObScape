@@ -12,3 +12,7 @@ tokio.workspace = true
 futures-util.workspace = true
 async-stream.workspace = true
 tokio-stream.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

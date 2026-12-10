@@ -6,15 +6,17 @@
 2. Build project with `cargo build -r`
 3. Run the http server with `cargo run -p ob_core` (Add ` -- --verbose` for verbose mode)
 4. Make your config in opened text redactor or open file manually in `~/.config/obscape/config.toml`
-5. Put secrets into `.env` in the working directory (see `.env.example`): `OBSISTENT_AGENT_<NAME>_API_KEY` for each agent, optionally `OBSISTENT_DATABASE`. They override `api_key` / `database_url` from `config.toml`
-6. Launch server again
+5. Put secrets into `.env` in the working directory (see `.env.example`): `OBSISTENT_AGENT_<NAME>_API_KEY` for each agent, optionally `OBSISTENT_DATABASE`. They override `api_key` / `database_url` from `config.toml`. A `.env` in the current directory or its nearest parent is loaded; a missing file is ignored, but a read/parse error stops startup.
+6. Launch server again. By default it listens on `127.0.0.1:11080` only.
 ### Docker:
 > Ensure what you have `docker` and `docker-compose` (docker-compose v2, not v1)
 1. Clone this repo ```git clone https://github.com/mountcd/obscape```
-2. Put ready to use `config.toml` in project catalog (leave `api_key` empty)
+2. Put a ready `config.toml` in the project directory (leave `api_key` empty). The container must be reachable through its published port, so set `http_bind = "0.0.0.0:11080"`; with a non-loopback bind an `api_token` is required.
 3. `cp .env.example .env` and fill in `POSTGRES_PASSWORD`, `OBSISTENT_API_TOKEN` and `OBSISTENT_AGENT_<NAME>_API_KEY`
 4. Build project with `docker compose build`
 5. Run project with `docker compose up`
+
+> Compose publishes the port on `127.0.0.1` only. For remote access, put a TLS reverse proxy/tunnel in front; do not expose the container port directly. The same applies to a local `http_bind = "0.0.0.0:11080"`: it is a non-loopback bind, so a token is mandatory. `stop_grace_period: 240s` leaves room for a full request (120 s agent timeout + 60 s slack) plus MCP/database shutdown; do not lower it below the request budget.
 
 > If `docker ps` answers `permission denied while trying to connect to the docker API`, your user is in the `docker` group but the current session has no token for it — log in again (or use `newgrp docker` / `sudo docker`).
 
@@ -23,6 +25,12 @@ Two access details worth knowing:
 - **Control socket**: it is created in the config directory (`/home/obscape/control.sock` in the container, `:rw` — only `config.toml` is mounted read-only). To reach it from the host, additionally mount a writable directory, e.g. `- "./.control:/home/obscape/.control"` with `control_socket = "/home/obscape/.control/control.sock"`.
 ## How to use it
 If `OBSISTENT_API_TOKEN` (or `api_token` in `config.toml`) is set, every `/v1/chat/*` request must carry `Authorization: Bearer <token>`. `/v1/health` is always open and returns `503` when the database is unreachable.
+
+The default `http_bind` is `127.0.0.1:11080`. Binding to a non-loopback address without a token is refused at startup; `--allow-insecure-bind` exists only for deliberate, isolated debugging and should not be used on a reachable network.
+
+**Trust boundary:** the API is designed for a trusted backend, not for direct use by untrusted end users. The shared bearer token proves knowledge of one secret, but `user_id` is taken from the request body and is not tied to any authenticated subject. Anyone holding the token can claim another `user_id` and, with a known/guessed `chat_id`, continue that user's chat. If you need multi-user isolation, authenticate each user yourself and keep the core behind that service, or replace the body-supplied `user_id` with a server-derived subject. Use HTTPS at a reverse proxy in front of the core; the token must not cross an untrusted network in plaintext.
+
+**Safe retries:** send an `Idempotency-Key` header with each non-streaming `/v1/chat/new` or `/v1/chat/message` request (1–255 visible ASCII chars, e.g. a UUID). The key is scoped by `user_id`; the server stores the exact body hash and the completed response. Repeating the same key and body replays the saved response without calling the model again. Reusing the key with a different body or operation returns `409`, as does repeating while the first request is still in progress. An explicit upstream error releases the key so you can retry. Without a key, do **not** automatically retry a request whose result is unknown — the turn may already be paid for and saved. `Idempotency-Key` is rejected for `stream=true` requests: an SSE stream cannot be replayed from a stored response.
 
 > GET .../v1/health - get status of the core and its database
 

@@ -36,7 +36,15 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "${OB_PORT:-11080}:11080"
+      # Только loopback хоста. Для внешнего доступа — reverse proxy/туннель
+      # с TLS, а не публикация контейнера в сеть.
+      - "127.0.0.1:${OB_PORT:-11080}:11080"
+    # Бюджет одного запроса = max(timeout_secs агента) + 60 с (slack),
+    # по умолчанию 120 + 60 = 180 с. Compose по умолчанию ждёт всего 10 с
+    # и убивает запрос на середине генерации (R28). 240 с = запрос + запас
+    # на MCP/БД; axum при SIGTERM перестаёт принимать новые соединения и
+    # дожидается активных.
+    stop_grace_period: 240s
     restart: unless-stopped
   
 volumes:

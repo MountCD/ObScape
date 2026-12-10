@@ -40,6 +40,9 @@ pub struct ControlState {
     pub socket_path: PathBuf,
     /// Адрес, на который уже забинден HTTP-сервер.
     pub http_bind: String,
+    /// Явный `--allow-insecure-bind`: разрешает не-loopback bind без токена
+    /// также при `reload`/`set`.
+    pub allow_insecure_bind: bool,
 }
 
 /// Входящая команда. Тег — значение поля `cmd`.
@@ -218,6 +221,9 @@ fn check_appliable(state: &ControlState, cfg: &Config) -> Result<(), String> {
                 .into(),
         );
     }
+    // `reload`/`set` не должны открыть внешний API, сняв токен с уже
+    // запущенного процесса.
+    config::check_bind_security(cfg, state.allow_insecure_bind)?;
     let current = state.assistant.config();
     if cfg.database_url != current.database_url {
         return Err("database_url cannot be changed at runtime (restart required)".into());
@@ -227,13 +233,7 @@ fn check_appliable(state: &ControlState, cfg: &Config) -> Result<(), String> {
     if cfg.mcp_file != current.mcp_file {
         return Err("mcp_file cannot be changed at runtime (restart required)".into());
     }
-    let new_bind = cfg
-        .http_bind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(config::DEFAULT_HTTP_BIND)
-        .to_string();
+    let new_bind = config::effective_bind(cfg);
     if new_bind != state.http_bind {
         return Err(format!(
             "http_bind cannot be changed at runtime (restart required, server is bound to {})",
@@ -338,6 +338,9 @@ tools = {}
             config_path: dir.path().join("config.toml"),
             socket_path: dir.path().join("control.sock"),
             http_bind: "0.0.0.0:11080".into(),
+            // Тестовый конфиг без токена слушает 0.0.0.0; большинство тестов
+            // проверяют другие правила, поэтому небезопасный режим разрешён.
+            allow_insecure_bind: true,
         }
     }
 
@@ -366,7 +369,8 @@ tools = {}
         let text = reply["config"].as_str().expect("config toml");
         assert!(!text.contains("s3cret"), "password leaked: {text}");
         assert!(!text.contains("\"k\""), "api_key leaked: {text}");
-        assert!(text.contains("user:***@"), "{text}");
+        assert!(!text.contains("user:"), "userinfo leaked: {text}");
+        assert!(text.contains("postgres://localhost:5432/obscape"), "{text}");
         assert!(text.contains("history_limit"), "{text}");
 
         // Замаскированный конфиг не принимается обратно.
@@ -457,6 +461,21 @@ tools = {}
         assert_eq!(state.assistant.config().shared_prompt, "shared v1");
         let on_disk = std::fs::read_to_string(&state.config_path).unwrap();
         assert!(on_disk.contains("shared v1"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn set_cannot_remove_token_from_public_bind() {
+        let dir = TempDir::new();
+        let mut state = state_in(&dir);
+        state.allow_insecure_bind = false;
+
+        let mut cfg = state.assistant.config().as_ref().clone();
+        cfg.api_token = Some("token".into());
+        assert!(check_appliable(&state, &cfg).is_ok());
+
+        cfg.api_token = None;
+        let err = check_appliable(&state, &cfg).unwrap_err();
+        assert!(err.contains("without OBSISTENT_API_TOKEN"), "{err}");
     }
 
     #[tokio::test]

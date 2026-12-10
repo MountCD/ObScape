@@ -17,3 +17,4 @@ tokio-stream.workspace = true
 async-stream.workspace = true
 base64.workspace = true
 sha2.workspace = true
+dotenvy.workspace = true

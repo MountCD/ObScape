@@ -272,10 +272,18 @@ impl Assistant {
         // первого хода; публичный `send_message` здесь не вызываем, иначе
         // получим повторный захват того же mutex.
         let _lock = self.chat_locks.lock(chat_id).await;
-        let reply = self
+        let reply = match self
             .send_message_inner(user_id, chat_id, message, media)
             .await
-            .map_err(|e| self.with_chat_hint(e))?;
+        {
+            Ok(reply) => reply,
+            Err(e) => {
+                // Клиент не знает chat_id из-за ошибки: оставлять чат с
+                // system prompt и мусорными строками бессмысленно (R08).
+                self.cleanup_failed_chat(chat_id, &e).await;
+                return Err(self.with_chat_hint(e));
+            }
+        };
         Ok((chat_id, reply))
     }
 
@@ -306,9 +314,16 @@ impl Assistant {
         vlog!(&cfg, "chat {chat_id} created for agent `{}`", a_cfg.name());
 
         let lock = self.chat_locks.lock(chat_id).await;
-        self.send_message_stream_inner(user_id, chat_id, message, media, lock)
+        match self
+            .send_message_stream_inner(user_id, chat_id, message, media, lock, true)
             .await
-            .map_err(|e| self.with_chat_hint(e))
+        {
+            Ok(stream) => Ok(stream),
+            Err(e) => {
+                self.cleanup_failed_chat(chat_id, &e).await;
+                Err(self.with_chat_hint(e))
+            }
+        }
     }
 
     /// Сообщение в существующий чат. Агент не передаётся — он берётся из БД
@@ -353,9 +368,7 @@ impl Assistant {
         {
             Ok(reply) => Ok(reply),
             Err(e) => {
-                if let Err(del) = self.db.delete_turn(turn_id).await {
-                    vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
-                }
+                rollback_turn(&self.db, turn_id, "reply generation").await;
                 Err(e)
             }
         }
@@ -370,7 +383,7 @@ impl Assistant {
         media: Vec<MediaInput>,
     ) -> Result<ChatStream, ObScapeError> {
         let lock = self.chat_locks.lock(chat_id).await;
-        self.send_message_stream_inner(user_id, chat_id, message, media, lock)
+        self.send_message_stream_inner(user_id, chat_id, message, media, lock, false)
             .await
     }
 
@@ -384,6 +397,7 @@ impl Assistant {
         message: String,
         media: Vec<MediaInput>,
         lock: ChatLock,
+        new_chat: bool,
     ) -> Result<ChatStream, ObScapeError> {
         let cfg = self.config();
         vlog!(&cfg, "streaming message for user {user_id}, chat {chat_id}");
@@ -408,9 +422,7 @@ impl Assistant {
         {
             Ok(deltas) => deltas,
             Err(e) => {
-                if let Err(del) = self.db.delete_turn(turn_id).await {
-                    vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
-                }
+                rollback_turn(&self.db, turn_id, "stream setup").await;
                 return Err(ObScapeError::Llm(e));
             }
         };
@@ -418,11 +430,11 @@ impl Assistant {
         let s = stream_events(
             deltas,
             self.db.clone(),
-            cfg,
             chat_id,
             user_id,
             turn_id,
             lock,
+            new_chat,
         );
         Ok(Box::pin(s))
     }
@@ -545,6 +557,17 @@ impl Assistant {
         Ok(())
     }
 
+    /// Удалить чат, первая реплика которого не была доставлена. Ошибка
+    /// cleanup не маскирует исходную, но всегда уходит в error-log (R08).
+    async fn cleanup_failed_chat(&self, chat_id: i64, reason: &ObScapeError) {
+        if let Err(e) = self.db.delete_chat(chat_id).await {
+            tracing::error!(
+                "failed to delete chat {chat_id} after first-turn error ({reason}): {e}; \
+                 leave it for manual cleanup"
+            );
+        }
+    }
+
     /// Добавить к ошибке подсказку, если чат уже создан, но сообщение
     /// не обработалось: клиенту будет что предъявить.
     fn with_chat_hint(&self, e: ObScapeError) -> ObScapeError {
@@ -567,9 +590,17 @@ impl Assistant {
             let text = agent::make_request_with(&self.http, cfg, &a_cfg.cfg, &history)
                 .await
                 .map_err(ObScapeError::Llm)?;
-            self.save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
-                .await?;
-            self.complete_turn(turn_id).await?;
+            if let Err(e) = self
+                .save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
+                .await
+            {
+                tracing::error!("turn {turn_id}: failed to save assistant reply: {e}");
+                return Err(e);
+            }
+            if let Err(e) = self.complete_turn(turn_id).await {
+                tracing::error!("turn {turn_id}: failed to complete after saving reply: {e}");
+                return Err(e);
+            }
             return Ok(Reply {
                 message: text,
                 tools: Vec::new(),
@@ -584,9 +615,17 @@ impl Assistant {
                 .map_err(ObScapeError::Llm)?;
             match reply {
                 LlmReply::Text(text) => {
-                    self.save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
-                        .await?;
-                    self.complete_turn(turn_id).await?;
+                    if let Err(e) = self
+                        .save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
+                        .await
+                    {
+                        tracing::error!("turn {turn_id}: failed to save tool-round reply: {e}");
+                        return Err(e);
+                    }
+                    if let Err(e) = self.complete_turn(turn_id).await {
+                        tracing::error!("turn {turn_id}: failed to complete tool round: {e}");
+                        return Err(e);
+                    }
                     return Ok(Reply {
                         message: text,
                         tools: outcomes,
@@ -767,11 +806,11 @@ impl NamedAgent {
 fn stream_events(
     deltas: DeltaStream,
     db: Arc<Database>,
-    cfg: Arc<Config>,
     chat_id: i64,
     user_id: i64,
     turn_id: i64,
     lock: ChatLock,
+    new_chat: bool,
 ) -> impl Stream<Item = StreamEvent> + Send {
     async_stream::stream! {
         use futures_util::StreamExt;
@@ -795,10 +834,9 @@ fn stream_events(
 
         if let Some(err) = failed {
             // Модель оборвалась: удаляем весь ход, чтобы повтор не дал
-            // двух `user` подряд, и сообщаем об ошибке.
-            if let Err(del) = db.delete_turn(turn_id).await {
-                vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
-            }
+            // двух `user` подряд, и сообщаем об ошибке. Для только что
+            // созданного чата id клиенту неизвестен — удаляем и его.
+            rollback_stream_failure(&db, chat_id, turn_id, new_chat, "upstream error").await;
             yield StreamEvent::Delta(format!("\u{0}error: {err}"));
             return;
         }
@@ -809,18 +847,14 @@ fn stream_events(
             ContentStruc::new(time, chat_id, user_id, full.clone()),
         );
         if let Err(e) = db.add_turn_message(msg, turn_id).await {
-            vlog!(&cfg, "failed to save assistant message: {e}");
-            if let Err(del) = db.delete_turn(turn_id).await {
-                vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
-            }
+            tracing::error!("turn {turn_id}: failed to save assistant message: {e}");
+            rollback_stream_failure(&db, chat_id, turn_id, new_chat, "assistant INSERT").await;
             yield StreamEvent::Delta(format!("\u{0}error: db error: {e}"));
             return;
         }
         if let Err(e) = db.complete_turn(turn_id).await {
-            vlog!(&cfg, "failed to complete turn {turn_id}: {e}");
-            if let Err(del) = db.delete_turn(turn_id).await {
-                vlog!(&cfg, "failed to roll back turn {turn_id}: {del}");
-            }
+            tracing::error!("turn {turn_id}: failed to complete: {e}");
+            rollback_stream_failure(&db, chat_id, turn_id, new_chat, "turn completion").await;
             yield StreamEvent::Delta(format!("\u{0}error: db error: {e}"));
             return;
         }
@@ -834,9 +868,40 @@ fn stream_events(
     }
 }
 
+/// Откат хода. Неудачная компенсация — операционная ошибка: пишем её в
+/// `error`-log независимо от `verbose`, иначе потеря истории останется
+/// незамеченной (R07).
+async fn rollback_turn(db: &Database, turn_id: i64, stage: &str) {
+    if let Err(e) = db.delete_turn(turn_id).await {
+        tracing::error!(
+            "failed to roll back turn {turn_id} after {stage}: {e}; it stays pending until the reaper marks it failed"
+        );
+    }
+}
+
+/// Откат потока: чужой чат удаляем целиком, существующий — только ход.
+async fn rollback_stream_failure(
+    db: &Database,
+    chat_id: i64,
+    turn_id: i64,
+    new_chat: bool,
+    stage: &str,
+) {
+    if new_chat {
+        if let Err(e) = db.delete_chat(chat_id).await {
+            tracing::error!(
+                "failed to delete new chat {chat_id} after {stage}: {e}; leave it for manual cleanup"
+            );
+        }
+    } else {
+        rollback_turn(db, turn_id, stage).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::post;
     use ob_common::config::{AgentConfig, Backend};
     use std::collections::HashMap;
 
@@ -931,6 +996,204 @@ mod tests {
             .execute_tool(&assistant.config(), &agent_cfg, &invocation)
             .await;
         assert!(outcome.error.as_deref().unwrap().contains("not found"));
+    }
+
+    fn test_database_url() -> Option<String> {
+        match std::env::var("OBSCAPE_TEST_DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => Some(url),
+            _ => {
+                if std::env::var_os("OBSCAPE_REQUIRE_TEST_DATABASE").is_some() {
+                    panic!(
+                        "OBSCAPE_TEST_DATABASE_URL must be set when \
+                         OBSCAPE_REQUIRE_TEST_DATABASE is set"
+                    );
+                }
+                eprintln!("OBSCAPE_TEST_DATABASE_URL is not set, skipping");
+                None
+            }
+        }
+    }
+
+    fn unique_id() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i64
+    }
+
+    /// Отдельная схема: fault-инъекция (CHECK/trigger) не должна ломать
+    /// параллельные тесты на общей тестовой БД.
+    async fn isolated_db(base: &str) -> (Database, sqlx::PgPool, String) {
+        let schema = format!("obscape_turn_{}_{}", std::process::id(), unique_id());
+        let admin = sqlx::PgPool::connect(base).await.expect("postgres");
+        sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
+            .execute(&admin)
+            .await
+            .expect("create schema");
+        let mut url = reqwest::Url::parse(base).expect("database URL");
+        url.query_pairs_mut()
+            .append_pair("options", &format!("-c search_path={schema}"));
+        let pool = sqlx::PgPool::connect(url.as_str())
+            .await
+            .expect("isolated pool");
+        let db = Database::open_db(url.as_str()).await.expect("open_db");
+        (db, pool, schema)
+    }
+
+    async fn drop_schema(base: &str, schema: &str) {
+        let admin = sqlx::PgPool::connect(base).await.expect("postgres");
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        )))
+        .execute(&admin)
+        .await;
+    }
+
+    /// Успешный мок апстрима: один ответ "pong".
+    async fn ok_upstream() -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route(
+            "/v1/",
+            post(|| async {
+                axum::Json(serde_json::json!({
+                    "choices": [{ "message": { "content": "pong" } }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1/"), handle)
+    }
+
+    #[tokio::test]
+    async fn failed_first_turn_deletes_new_chat() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let (db, pool, schema) = isolated_db(&url).await;
+        let user = unique_id();
+        let mut a = agent(&[]);
+        a.api_url = "http://127.0.0.1:1/".into(); // connection refused
+        let assistant = Assistant::with_tools(db, config(a), ToolRegistry::new());
+
+        let result = assistant
+            .create_chat(user, "first".into(), None, vec![])
+            .await;
+        assert!(result.is_err(), "{result:?}");
+
+        let chats: i64 = sqlx::query_scalar("SELECT count(*) FROM chats WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .expect("count chats");
+        let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .expect("count messages");
+        assert_eq!(chats, 0, "unreachable chat was left behind");
+        assert_eq!(messages, 0, "unreachable chat messages were left behind");
+
+        drop_schema(&url, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn failed_assistant_insert_rolls_back_turn() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let (db, pool, schema) = isolated_db(&url).await;
+        let user = unique_id();
+        let (api_url, server) = ok_upstream().await;
+        let mut a = agent(&[]);
+        a.api_url = api_url;
+        let assistant = Assistant::with_tools(db, config(a), ToolRegistry::new());
+
+        let (chat_id, _) = assistant
+            .create_chat(user, "first".into(), None, vec![])
+            .await
+            .expect("first turn succeeds before injection");
+
+        // Инъекция: вставка ответа ассистента падает, пользовательская
+        // реплика уже записана как `pending`.
+        sqlx::query(
+            "ALTER TABLE messages ADD CONSTRAINT test_no_assistant CHECK (role <> 'assistant')",
+        )
+        .execute(&pool)
+        .await
+        .expect("inject INSERT failure");
+
+        let err = assistant
+            .send_message(user, chat_id, "second".into(), vec![])
+            .await
+            .expect_err("assistant INSERT must fail");
+        assert!(matches!(err, ObScapeError::Db(_)), "{err:?}");
+
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE chat_id = $1 AND state = 'pending'",
+        )
+        .bind(chat_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count pending");
+        assert_eq!(pending, 0, "failed turn was not rolled back");
+
+        server.abort();
+        drop_schema(&url, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn failed_delete_leaves_pending_rows_for_reaper() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let (db, pool, schema) = isolated_db(&url).await;
+        let user = unique_id();
+        let (api_url, server) = ok_upstream().await;
+        let mut a = agent(&[]);
+        a.api_url = api_url;
+        let assistant = Assistant::with_tools(db, config(a.clone()), ToolRegistry::new());
+        let (chat_id, _) = assistant
+            .create_chat(user, "first".into(), None, vec![])
+            .await
+            .expect("first turn succeeds before injection");
+
+        // Инъекция: компенсация (DELETE) падает. Ошибка обязана уйти в
+        // error-log, а строка остаться `pending` — репер пометит её failed.
+        sqlx::query(
+            "CREATE FUNCTION test_fail_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'injected delete failure'; END; $$",
+        )
+        .execute(&pool)
+        .await
+        .expect("inject DELETE failure function");
+        sqlx::query(
+            "CREATE TRIGGER test_fail_delete BEFORE DELETE ON messages \
+             FOR EACH ROW EXECUTE FUNCTION test_fail_delete()",
+        )
+        .execute(&pool)
+        .await
+        .expect("inject DELETE failure trigger");
+
+        a.api_url = "http://127.0.0.1:1/".into();
+        assistant.replace_config(config(a)).expect("config swap");
+        let err = assistant
+            .send_message(user, chat_id, "second".into(), vec![])
+            .await
+            .expect_err("upstream must fail");
+        assert!(matches!(err, ObScapeError::Llm(_)), "{err:?}");
+
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE chat_id = $1 AND state = 'pending'",
+        )
+        .bind(chat_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count pending");
+        assert_eq!(pending, 1, "failed compensation must leave a visible trace");
+
+        server.abort();
+        drop_schema(&url, &schema).await;
     }
 
     #[test]

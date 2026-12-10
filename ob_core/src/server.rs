@@ -12,12 +12,14 @@ use axum::{
     },
     routing::{get, post},
 };
+use ob_common::database::request_hash;
 use ob_common::time::unix_secs;
 use ob_common::tools::{executor::ToolOutcome, registry::ToolRegistry};
 use ob_common::vision::{self, VisionInput};
 use ob_lib::{MediaInput, Reply};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::StreamExt;
@@ -35,6 +37,9 @@ const HEALTH_DB_TIMEOUT: Duration = Duration::from_secs(2);
 /// Период keep-alive-комментариев в SSE-потоке: прокси и браузеры
 /// рвут «тихое» соединение, а комментарий `:` держит его живым.
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+/// Заголовок идемпотентности. Ключ уникален в паре с доверительным `user_id`.
+const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 // Запас поверх `timeout_secs` агента живёт в `config::request_timeout`:
 // `Assistant` уже ограничивает каждый запрос апстрима, а слой ловит только
 // по-настоящему зависшие запросы. Таймаут считается на каждый запрос, поэтому
@@ -100,7 +105,7 @@ async fn require_token(State(state): State<AppState>, req: Request, next: Next) 
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         .filter(|(v, _)| v.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim_start())
+        .map(|(_, token)| token.trim())
         .filter(|v| !v.is_empty());
     match presented {
         Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => next.run(req).await,
@@ -250,6 +255,9 @@ pub enum AppError {
     /// Тело запроса больше разрешённого (413).
     TooLarge(String),
     NotFound(String),
+    /// Конфликт идемпотентности: тот же ключ с другим телом или незавершённая
+    /// операция (409). Повтор не должен запускать вторую генерацию.
+    Conflict(String),
     Core(crate::ObScapeError),
 }
 
@@ -260,6 +268,7 @@ impl AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
+            AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Core(e) => match e {
                 crate::ObScapeError::BadRequest(_) => StatusCode::BAD_REQUEST,
                 crate::ObScapeError::Llm(_) => StatusCode::BAD_GATEWAY,
@@ -274,9 +283,10 @@ impl AppError {
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppError::BadRequest(m) | AppError::TooLarge(m) | AppError::NotFound(m) => {
-                write!(f, "{m}")
-            }
+            AppError::BadRequest(m)
+            | AppError::TooLarge(m)
+            | AppError::NotFound(m)
+            | AppError::Conflict(m) => write!(f, "{m}"),
             AppError::Core(e) => write!(f, "{e}"),
         }
     }
@@ -285,6 +295,148 @@ impl std::fmt::Display for AppError {
 impl From<crate::ObScapeError> for AppError {
     fn from(e: crate::ObScapeError) -> Self {
         AppError::Core(e)
+    }
+}
+
+// ---- Идемпотентность (R09) ----------------------------------------------
+
+/// Что делать с запросом после проверки `Idempotency-Key`.
+enum IdempotencyDecision {
+    /// Ключ свободен (или заголовок не задан) — выполняем операцию.
+    Proceed,
+    /// Операция уже завершилась: отдаём сохранённый ответ без вызова модели.
+    Replay(String),
+}
+
+/// Прочитать и проверить ключ: только видимые ASCII, 1..255 байт.
+fn idempotency_key(req: &Request) -> Result<Option<String>, AppError> {
+    let Some(raw) = req.headers().get(IDEMPOTENCY_HEADER) else {
+        return Ok(None);
+    };
+    let key = raw
+        .to_str()
+        .map_err(|_| AppError::BadRequest("Idempotency-Key must be visible ASCII".into()))?;
+    if key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || key.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return Err(AppError::BadRequest(
+            "Idempotency-Key must be 1..255 visible ASCII characters".into(),
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// Reserve or replay. Три попытки закрывают гонку двух одновременно
+/// пришедших запросов с одним ключом: второй увидит запись первого.
+async fn idempotency_check(
+    db: &Database,
+    user_id: i64,
+    key: &str,
+    operation: &str,
+    hash: &str,
+) -> Result<IdempotencyDecision, AppError> {
+    for _ in 0..3 {
+        let record = db
+            .idempotency_get(user_id, key)
+            .await
+            .map_err(crate::ObScapeError::Db)?;
+        if let Some(record) = record {
+            if record.operation != operation || record.request_hash != hash {
+                return Err(AppError::Conflict(
+                    "Idempotency-Key was already used with a different request".into(),
+                ));
+            }
+            return match record.response {
+                Some(json) => Ok(IdempotencyDecision::Replay(json)),
+                None => Err(AppError::Conflict(
+                    "an operation with this Idempotency-Key is still in progress".into(),
+                )),
+            };
+        }
+        if db
+            .idempotency_begin(user_id, key, operation, hash)
+            .await
+            .map_err(crate::ObScapeError::Db)?
+        {
+            return Ok(IdempotencyDecision::Proceed);
+        }
+    }
+    Err(AppError::Conflict(
+        "could not reserve Idempotency-Key, retry the request".into(),
+    ))
+}
+
+/// Сохранить успешный ответ. Ошибка записи не отменяет уже выполненную и
+/// оплаченную операцию: повтор всё равно получит `409` по занятому ключу.
+async fn idempotency_complete(db: &Database, user_id: i64, key: &str, response_json: &str) {
+    if let Err(e) = db.idempotency_complete(user_id, key, response_json).await {
+        tracing::error!(
+            "failed to store response for idempotency key `{key}` of user {user_id}: {e}; \
+             retries with this key will be rejected until manual cleanup"
+        );
+    }
+}
+
+/// Явная ошибка операции освобождает ключ: повтор после реального сбоя
+/// допустим и не создаёт дублей (успешные ответы не удаляются).
+async fn idempotency_abort(db: &Database, user_id: i64, key: &str) {
+    if let Err(e) = db.idempotency_release(user_id, key).await {
+        tracing::error!(
+            "failed to release idempotency key `{key}` of user {user_id}: {e}; \
+             retry with this key will be rejected until manual cleanup"
+        );
+    }
+}
+
+fn replay_response(json: &str) -> Response {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => AppError::Core(crate::ObScapeError::Internal(
+            "corrupted idempotency record".into(),
+        ))
+        .into_response(),
+    }
+}
+
+/// Выполнить операцию с ключом: либо вернуть сохранённый результат,
+/// либо выполнить действие один раз и зафиксировать ответ.
+async fn idempotent<F, Fut>(
+    state: &AppState,
+    user_id: i64,
+    key: Option<String>,
+    operation: &str,
+    hash: &str,
+    action: F,
+) -> Result<Response, AppError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<AssistantOut, AppError>>,
+{
+    let Some(key) = key else {
+        return Ok(Json(action().await?).into_response());
+    };
+    match idempotency_check(&state.db, user_id, &key, operation, hash).await? {
+        IdempotencyDecision::Replay(json) => Ok(replay_response(&json)),
+        IdempotencyDecision::Proceed => match action().await {
+            Ok(out) => {
+                // `AssistantOut` всегда сериализуем, но на всякий случай не
+                // роняем уже выполненный запрос из-за ошибки сериализации.
+                match serde_json::to_string(&out) {
+                    Ok(json) => {
+                        idempotency_complete(&state.db, user_id, &key, &json).await;
+                    }
+                    Err(e) => tracing::error!(
+                        "failed to serialize response for idempotency key `{key}`: {e}"
+                    ),
+                }
+                Ok(Json(out).into_response())
+            }
+            Err(e) => {
+                idempotency_abort(&state.db, user_id, &key).await;
+                Err(e)
+            }
+        },
     }
 }
 
@@ -327,72 +479,84 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 /// `?stream=true` (или `"stream": true` в теле) → ответ уходит SSE-потоком.
 async fn create_chat(State(state): State<AppState>, req: Request) -> Result<Response, AppError> {
     let wants_stream = is_stream_request(&req);
-    let req: NewChatIn = read_json(req).await?;
+    let key = idempotency_key(&req)?;
+    let (req, raw): (NewChatIn, _) = read_json_with_body(req).await?;
     validate_message(&req.message)?;
+    let user_id = req.user_id;
+    let media: Vec<MediaInput> = parse_image(req.image.clone(), req.save_media)?
+        .into_iter()
+        .collect();
 
-    let media = parse_image(req.image, req.save_media)?;
     if wants_stream || req.stream {
+        // SSE не воспроизводится из сохранённого ответа: явно отказываем,
+        // чтобы ключ молча не проигнорировался.
+        if key.is_some() {
+            return Err(AppError::BadRequest(
+                "Idempotency-Key is not supported for streaming responses".into(),
+            ));
+        }
         return Ok(stream_response(
             state
                 .assistant
-                .create_chat_stream(
-                    req.user_id,
-                    req.message,
-                    req.agent,
-                    media.into_iter().collect(),
-                )
+                .create_chat_stream(user_id, req.message, req.agent, media.into_iter().collect())
                 .await?,
         ));
     }
 
-    let (chat_id, reply) = state
-        .assistant
-        .create_chat(
-            req.user_id,
-            req.message,
-            req.agent,
-            media.into_iter().collect(),
-        )
-        .await?;
-
-    Ok(Json(AssistantOut::new(chat_id, reply)).into_response())
+    let hash = request_hash("chat/new", user_id, &raw);
+    idempotent(&state, user_id, key, "chat/new", &hash, || async {
+        let (chat_id, reply) = state
+            .assistant
+            .create_chat(
+                user_id,
+                req.message.clone(),
+                req.agent.clone(),
+                media.clone(),
+            )
+            .await?;
+        Ok(AssistantOut::new(chat_id, reply))
+    })
+    .await
 }
 
 /// `POST /v1/chat/message` — добавить сообщение в существующий чат.
 async fn post_message(State(state): State<AppState>, req: Request) -> Result<Response, AppError> {
     let wants_stream = is_stream_request(&req);
-    let req: MessageIn = read_json(req).await?;
+    let key = idempotency_key(&req)?;
+    let (req, raw): (MessageIn, _) = read_json_with_body(req).await?;
     validate_message(&req.message)?;
     if req.chat_id <= 0 {
         return Err(AppError::BadRequest("chat_id must be positive".into()));
     }
+    let user_id = req.user_id;
+    let chat_id = req.chat_id;
+    let media: Vec<MediaInput> = parse_image(req.image.clone(), req.save_media)?
+        .into_iter()
+        .collect();
 
-    let media = parse_image(req.image, req.save_media)?;
     if wants_stream || req.stream {
+        if key.is_some() {
+            return Err(AppError::BadRequest(
+                "Idempotency-Key is not supported for streaming responses".into(),
+            ));
+        }
         return Ok(stream_response(
             state
                 .assistant
-                .send_message_stream(
-                    req.user_id,
-                    req.chat_id,
-                    req.message,
-                    media.into_iter().collect(),
-                )
+                .send_message_stream(user_id, chat_id, req.message, media.into_iter().collect())
                 .await?,
         ));
     }
 
-    let reply = state
-        .assistant
-        .send_message(
-            req.user_id,
-            req.chat_id,
-            req.message,
-            media.into_iter().collect(),
-        )
-        .await?;
-
-    Ok(Json(AssistantOut::new(req.chat_id, reply)).into_response())
+    let hash = request_hash("chat/message", user_id, &raw);
+    idempotent(&state, user_id, key, "chat/message", &hash, || async {
+        let reply = state
+            .assistant
+            .send_message(user_id, chat_id, req.message.clone(), media.clone())
+            .await?;
+        Ok(AssistantOut::new(chat_id, reply))
+    })
+    .await
 }
 
 /// `GET /v1/media/{message_id}` — отдать картинку сообщения.
@@ -447,12 +611,16 @@ fn media_response(mime: String, bytes: Vec<u8>) -> Response {
         .into_response()
 }
 
-/// Тело запроса читается с лимитом, который зависит от наличия `image`.
-async fn read_json<T: serde::de::DeserializeOwned>(req: Request) -> Result<T, AppError> {
+/// Тело запроса читается с лимитом, который зависит от наличия `image` и
+/// возвращает точные байты — они нужны для хэша `Idempotency-Key` (R09).
+async fn read_json_with_body<T: serde::de::DeserializeOwned>(
+    req: Request,
+) -> Result<(T, bytes::Bytes), AppError> {
     let limit = request_body_limit(&req);
     let bytes = read_limited_body(req, limit).await?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
+    Ok((value, bytes))
 }
 
 /// Лимит тела: с картинкой он больше, чем для обычного JSON.
@@ -522,7 +690,7 @@ fn stream_response(mut events: ob_lib::ChatStream) -> Response {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{Request, header};
+    use axum::http::{HeaderValue, Request, header};
     use base64::Engine as _;
     use http_body_util::BodyExt;
     use ob_common::config::AgentConfig;
@@ -650,6 +818,15 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["error"], "message is empty");
 
+        // Имя схемы Bearer регистронезависимо (RFC 9110), токен — нет.
+        let req = Request::post("/v1/chat/new")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "bEaReR s3cret")
+            .body(Body::from(r#"{"user_id":1,"message":" "}"#))
+            .unwrap();
+        let (status, _) = call(app_with(cfg.clone()), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
         // /v1/health токена не требует.
         let req = Request::get("/v1/health").body(Body::empty()).unwrap();
         let (status, _) = call(app_with(cfg), req).await;
@@ -723,6 +900,173 @@ mod tests {
     /// Сквозной тест: реальный Postgres (из `OBSCAPE_TEST_DATABASE_URL`)
     /// и замоканный OpenAI-совместимый апстрим на локальном порту.
     /// Без переменной окружения тест пропускается.
+    fn with_key(req: Request<Body>, key: &str) -> Request<Body> {
+        let mut req = req;
+        req.headers_mut()
+            .insert(IDEMPOTENCY_HEADER, HeaderValue::from_str(key).unwrap());
+        req
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_is_validated_and_stream_is_rejected() {
+        let app = app("http://127.0.0.1:1/");
+        for bad in ["", "has space", "has\ttab", &"x".repeat(256)] {
+            let req = with_key(
+                post_json("/v1/chat/new", r#"{"user_id":1,"message":"hi"}"#.into()),
+                bad,
+            );
+            let (status, json) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {json}");
+        }
+
+        // SSE не умеет воспроизводиться из сохранённого ответа — ключ
+        // отклоняем явно, а не игнорируем.
+        let req = with_key(
+            post_json(
+                "/v1/chat/new",
+                r#"{"user_id":1,"message":"hi","stream":true}"#.into(),
+            ),
+            "valid-key",
+        );
+        let (status, json) = call(app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("not supported for streaming")
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_request_replays_result_and_rejects_changed_body() {
+        let Some(db_url) = test_database_url() else {
+            return;
+        };
+        let calls: Arc<StdMutex<usize>> = Arc::default();
+        let seen_calls = calls.clone();
+        let mock = Router::new().route(
+            "/v1/",
+            post(move || {
+                let calls = seen_calls.clone();
+                async move {
+                    *calls.lock().unwrap() += 1;
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{ "message": { "content": "pong" } }]
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let cfg = test_config(&format!("http://{addr}/v1/"));
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let app = router(AppState::new(db, cfg));
+        let user = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i64;
+        let key = format!("idem-{user}");
+        let body = format!(r#"{{"user_id":{user},"message":"ping"}}"#);
+
+        let (status, first) = call(
+            app.clone(),
+            with_key(post_json("/v1/chat/new", body.clone()), &key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["message"], "pong");
+        assert_eq!(*calls.lock().unwrap(), 1);
+
+        // Повтор после «потерянного» ответа: тот же JSON, ноль вызовов модели.
+        let (status, replay) = call(
+            app.clone(),
+            with_key(post_json("/v1/chat/new", body.clone()), &key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, first);
+        assert_eq!(*calls.lock().unwrap(), 1, "model was called twice");
+
+        // Тот же ключ, но другое тело — 409, а не второй платёж.
+        let changed = format!(r#"{{"user_id":{user},"message":"changed"}}"#);
+        let (status, json) = call(
+            app.clone(),
+            with_key(post_json("/v1/chat/new", changed), &key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(*calls.lock().unwrap(), 1);
+
+        // Ключ изолирован по user_id: другой пользователь может его занять.
+        let other = format!(r#"{{"user_id":{},"message":"ping"}}"#, user + 1);
+        let (status, json) = call(app, with_key(post_json("/v1/chat/new", other), &key)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_is_released_after_upstream_error() {
+        let Some(db_url) = test_database_url() else {
+            return;
+        };
+        let fail = Arc::new(StdMutex::new(true));
+        let mock_fail = fail.clone();
+        let mock = Router::new().route(
+            "/v1/",
+            post(move || {
+                let fail = mock_fail.clone();
+                async move {
+                    if *fail.lock().unwrap() {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({})),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "choices": [{ "message": { "content": "pong" } }]
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let cfg = test_config(&format!("http://{addr}/v1/"));
+        let db = Database::open_db(&db_url).await.expect("postgres");
+        let app = router(AppState::new(db, cfg));
+        let user = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i64;
+        let key = format!("idem-error-{user}");
+        let body = format!(r#"{{"user_id":{user},"message":"ping"}}"#);
+
+        let (status, _) = call(
+            app.clone(),
+            with_key(post_json("/v1/chat/new", body.clone()), &key),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // Явная ошибка освободила ключ: повтор после починки апстрима
+        // выполняется, а не получает 409.
+        *fail.lock().unwrap() = false;
+        let (status, json) = call(app, with_key(post_json("/v1/chat/new", body), &key)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["message"], "pong");
+    }
+
     #[tokio::test]
     async fn chat_round_trip_with_mocked_upstream() {
         let Some(db_url) = test_database_url() else {

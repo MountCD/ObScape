@@ -10,9 +10,13 @@ pub mod server;
 
 #[tokio::main]
 async fn main() {
-    // .env из текущей директории (если есть). Уже заданные переменные
-    // окружения имеют приоритет — dotenvy их не перезаписывает.
-    let _ = dotenvy::dotenv();
+    // `.env` из текущей директории или ближайшего родительского каталога.
+    // Отсутствие файла допустимо; ошибка доступа/разбора должна остановить
+    // запуск, иначе часть секретов молча не применится.
+    if let Err(e) = config::load_dotenv() {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
 
     // 0. Разбираем аргументы и ENV один раз.
     let overrides = match config::parse_cli() {
@@ -73,6 +77,44 @@ async fn main() {
         return;
     }
 
+    // Логи в stderr всегда: ошибки и 5xx — на info, в verbose — каждый
+    // запрос (tower_http=debug). RUST_LOG переопределяет фильтр целиком.
+    let default_filter = if cfg.verbose {
+        "info,tower_http=debug"
+    } else {
+        "info"
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| default_filter.into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    // Не даём случайно поднять открытый API на внешнем интерфейсе: без
+    // токена это допускается только на loopback или по явному флагу.
+    let bind_addr = config::effective_bind(&cfg);
+    if let Err(e) = config::check_bind_security(&cfg, overrides.allow_insecure_bind()) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    if !config::is_loopback_bind(&bind_addr) {
+        if cfg.api_token.is_some() {
+            tracing::warn!(
+                "server listens on non-loopback {bind_addr}; the shared bearer token does not \
+                 isolate users: user_id is trusted from the request body, so put this API \
+                 behind a trusted backend"
+            );
+        } else {
+            tracing::warn!(
+                "server listens on {bind_addr} without {} because --allow-insecure-bind was \
+                 used: /v1/chat/* is open to anyone who can reach it",
+                config::ENV_API_TOKEN
+            );
+        }
+    }
+
     // MCP-серверы запускаются до HTTP: конфиг с нерабочим сервером
     // считается ошибкой запуска, а не «тихо работаем без инструментов».
     let mcp_path = cfg.mcp_path(std::path::Path::new(&conf_path));
@@ -97,21 +139,6 @@ async fn main() {
         manifest.servers.len(),
         registry.list().len()
     );
-
-    // Логи в stderr всегда: ошибки и 5xx — на info, в verbose — каждый
-    // запрос (tower_http=debug). RUST_LOG переопределяет фильтр целиком.
-    let default_filter = if cfg.verbose {
-        "info,tower_http=debug"
-    } else {
-        "info"
-    };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| default_filter.into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
 
     // 2. Открываем БД (создаём таблицу при первом запуске).
     ob_common::vlog!(
@@ -138,17 +165,6 @@ async fn main() {
     }
 
     // 3-4. Запускаем ядро на порту и слушаем запросы.
-    let bind_addr = cfg
-        .http_bind
-        .clone()
-        .unwrap_or_else(|| config::DEFAULT_HTTP_BIND.to_string());
-    if cfg.api_token.is_none() && !is_loopback(&bind_addr) {
-        tracing::warn!(
-            "api_token is not set and the server listens on {bind_addr}: \
-             /v1/chat/* is open to anyone who can reach it (set {})",
-            config::ENV_API_TOKEN
-        );
-    }
 
     // Путь к Unix-сокету управления: явный `control_socket` из конфига
     // или `<каталог конфига>/control.sock` по умолчанию.
@@ -168,6 +184,7 @@ async fn main() {
         config_path: std::path::PathBuf::from(path.clone()),
         socket_path: control_path.clone(),
         http_bind: bind_addr.clone(),
+        allow_insecure_bind: overrides.allow_insecure_bind(),
     };
     // Сокет биндим до старта HTTP: ошибку вида «занято» нужно увидеть сразу.
     let control_listener = match control::bind(&control_state) {
@@ -244,12 +261,4 @@ async fn shutdown_signal() {
     }
 
     eprintln!("shutdown signal received, draining connections...");
-}
-
-/// `127.0.0.1:*` / `localhost:*` / `[::1]:*` — адрес, на который снаружи
-/// не попасть; для него отсутствие `api_token` не считается проблемой.
-fn is_loopback(bind: &str) -> bool {
-    bind.parse::<std::net::SocketAddr>()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or_else(|_| bind.starts_with("localhost:"))
 }
