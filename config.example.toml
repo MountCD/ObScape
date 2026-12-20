@@ -1,0 +1,17 @@
+# Copy to config.toml. Set OBSISTENT_DATABASE and OBSISTENT_API_TOKEN in .env.
+# Compose supplies the database connection and publishes only on host loopback.
+http_bind = "0.0.0.0:11080"
+shared_prompt = "Answer clearly and concisely."
+history_limit = 50
+mcp_file = "mcp.json"
+
+[agents.primary]
+enabled = true
+main = true
+backend = "openai"
+model_id = "gpt-4o-mini"
+api_url = "https://api.openai.com/v1/chat/completions"
+# Supply OBSISTENT_AGENT_PRIMARY_API_KEY in .env.
+personality_prompt = "Use the language of the user."
+timeout_secs = 120
+tools = {}

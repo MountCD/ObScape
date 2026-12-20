@@ -6,6 +6,7 @@ import base64
 import json
 import mimetypes
 import urllib.error
+from urllib.parse import urlencode
 import urllib.request
 from typing import Any, Iterator, Optional
 
@@ -39,6 +40,20 @@ class ApiError(ObScapeError):
         self.status = status
         self.message = message
         self.payload = payload
+        fields = payload if isinstance(payload, dict) else {}
+        self.code = fields.get("code")
+        self.request_id = fields.get("request_id")
+        self.retryable = fields.get("retryable") is True
+        self.retry_after_secs = fields.get("retry_after_secs")
+
+    @classmethod
+    def from_http_error(cls, exc: urllib.error.HTTPError) -> "ApiError":
+        with exc:
+            raw = exc.read()
+        payload = _try_json(raw)
+        fields = payload if isinstance(payload, dict) else {}
+        message = fields.get("message") or fields.get("error")
+        return cls(exc.code, str(message or raw.decode("utf-8", errors="replace") or exc.reason), payload)
 
 
 class ObScapeClient:
@@ -68,6 +83,21 @@ class ObScapeClient:
             if e.status == 503 and isinstance(e.payload, dict):
                 return e.payload
             raise
+
+    def list_chats(self, user_id: int, *, after: int = 0, limit: int = 20) -> dict:
+        """Страница чатов в порядке создания. Для продолжения передайте next_after."""
+        query = urlencode({"user_id": user_id, "after": after, "limit": limit})
+        return self._request("GET", f"/v1/chats?{query}")
+
+    def export_chat(self, user_id: int, chat_id: int, *, after: int = 0, limit: int = 20) -> dict:
+        """Страница завершённых пользовательских реплик и ответов."""
+        query = urlencode({"user_id": user_id, "after": after, "limit": limit})
+        return self._request("GET", f"/v1/chats/{int(chat_id)}?{query}")
+
+    def delete_chat(self, user_id: int, chat_id: int) -> dict:
+        """Безвозвратно удалить чат и его сообщения."""
+        query = urlencode({"user_id": user_id})
+        return self._request("DELETE", f"/v1/chats/{int(chat_id)}?{query}")
 
     def new_chat(
         self,
@@ -148,15 +178,7 @@ class ObScapeClient:
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            raw = e.read()
-            e.close()
-            payload = _try_json(raw)
-            message = (
-                str(payload["error"])
-                if isinstance(payload, dict) and "error" in payload
-                else (raw.decode("utf-8", errors="replace") or e.reason)
-            )
-            raise ApiError(e.code, message, payload) from None
+            raise ApiError.from_http_error(e) from None
         except (urllib.error.URLError, OSError) as e:
             raise ObScapeError(f"cannot reach {self.base_url}: {e}") from None
 
@@ -183,14 +205,7 @@ class ObScapeClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
-            raw = e.read()
-            e.close()
-            payload = _try_json(raw)
-            if isinstance(payload, dict) and "error" in payload:
-                message = str(payload["error"])
-            else:
-                message = raw.decode("utf-8", errors="replace") or e.reason
-            raise ApiError(e.code, message, payload) from None
+            raise ApiError.from_http_error(e) from None
         except (urllib.error.URLError, OSError) as e:
             raise ObScapeError(f"cannot reach {self.base_url}: {e}") from None
         parsed = _try_json(raw)

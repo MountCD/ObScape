@@ -25,19 +25,35 @@ impl ToolInvocation {
 pub struct ToolOutcome {
     pub call_id: String,
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    #[serde(flatten)]
+    pub outcome: ToolStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ToolStatus {
+    Success { result: Value },
+    Failure { error: String },
 }
 
 impl ToolOutcome {
+    pub fn result(&self) -> Option<&Value> {
+        match &self.outcome {
+            ToolStatus::Success { result } => Some(result),
+            _ => None,
+        }
+    }
+    pub fn error(&self) -> Option<&str> {
+        match &self.outcome {
+            ToolStatus::Failure { error } => Some(error),
+            _ => None,
+        }
+    }
     pub fn ok(call_id: String, name: String, result: Value) -> Self {
         ToolOutcome {
             call_id,
             name,
-            result: Some(result),
-            error: None,
+            outcome: ToolStatus::Success { result },
         }
     }
 
@@ -45,8 +61,7 @@ impl ToolOutcome {
         ToolOutcome {
             call_id,
             name,
-            result: None,
-            error: Some(error),
+            outcome: ToolStatus::Failure { error },
         }
     }
 }

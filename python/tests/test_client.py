@@ -59,7 +59,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._remember()
-        if self.path == "/v1/health":
+        if self.path.startswith("/v1/chats"):
+            self._reply(200, {"items": [], "next_after": None})
+        elif self.path == "/v1/health":
             self._reply(
                 _Handler.health_status,
                 {"status": "degraded", "db": "down"}
@@ -68,6 +70,10 @@ class _Handler(BaseHTTPRequestHandler):
             )
         else:
             self._reply(404, {"error": "not found"})
+
+    def do_DELETE(self) -> None:
+        self._remember()
+        self._reply(200, {"deleted": True})
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -126,6 +132,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(_Handler.last_body, {"user_id": 1, "message": "hi", "agent": "primary"})
         self.assertIsNone(_Handler.last_auth)
 
+    def test_chat_pages_and_deletion(self) -> None:
+        client = ObScapeClient(self.base_url, token="user")
+        self.assertEqual(client.list_chats(7, after=2)["items"], [])
+        self.assertEqual(_Handler.last_path, "/v1/chats?user_id=7&after=2&limit=20")
+        client.export_chat(7, 42, limit=3)
+        self.assertEqual(_Handler.last_path, "/v1/chats/42?user_id=7&after=0&limit=3")
+        self.assertTrue(client.delete_chat(7, 42)["deleted"])
+        self.assertEqual(_Handler.last_auth, "Bearer user")
+        self.assertEqual(_Handler.last_path, "/v1/chats/42?user_id=7")
+
     def test_send_message(self) -> None:
         client = ObScapeClient(self.base_url, timeout=5)
         client.send_message(user_id=7, chat_id=42, message="ещё")
@@ -133,6 +149,15 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(
             _Handler.last_body, {"user_id": 7, "chat_id": 42, "message": "ещё"}
         )
+
+    def test_error_envelope(self) -> None:
+        import io
+        from urllib.error import HTTPError
+
+        raw = b'{"code":"bad_request","message":"invalid","request_id":17}'
+        error = ApiError.from_http_error(HTTPError("/", 400, "Bad Request", {}, io.BytesIO(raw)))
+        self.assertEqual((error.status, error.code, error.message, error.request_id),
+                         (400, "bad_request", "invalid", 17))
 
     def test_http_error_becomes_api_error(self) -> None:
         client = ObScapeClient(self.base_url, timeout=5)

@@ -280,20 +280,24 @@ fn looks_masked(cfg: &Config) -> bool {
 mod tests {
     use super::*;
     use ob_common::database::Database;
-    use std::time::UNIX_EPOCH;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Временный каталог, удаляющийся за собой.
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new() -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir()
-                .join(format!("obscape-control-{}-{nanos}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("obscape-control-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => break path,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("test directory: {e}"),
+                }
+            };
             TempDir(dir)
         }
 
@@ -333,7 +337,7 @@ tools = {}
         let cfg = config::reload_config(&overrides).expect("load test config");
         let db = Database::connect_lazy(&cfg.database_url).expect("lazy pool");
         ControlState {
-            assistant: Arc::new(Assistant::new(db, cfg)),
+            assistant: Arc::new(Assistant::try_new(db, cfg).unwrap()),
             overrides,
             config_path: dir.path().join("config.toml"),
             socket_path: dir.path().join("control.sock"),

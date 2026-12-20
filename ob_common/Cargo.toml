@@ -2,6 +2,7 @@
 name = "ob_common"
 version = "0.0.6"
 edition = "2024"
+rust-version.workspace = true
 
 [dependencies]
 reqwest.workspace = true
@@ -10,6 +11,7 @@ serde_json.workspace = true
 toml.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 async-trait.workspace = true
 ollama-rs.workspace = true
 futures-util.workspace = true

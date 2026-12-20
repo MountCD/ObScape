@@ -1,6 +1,5 @@
 use ob_common::{
-    config::{self, format_conf_path},
-    database,
+    config, database,
     mcp::{McpManager, McpManifest},
     tools::registry::ToolRegistry,
 };
@@ -42,18 +41,19 @@ async fn main() {
     }
 
     // Авто-инициализация, если конфиг не найден.
-    let conf_path = match config::resolve_config_path(&overrides) {
+    let path = match config::resolve_config_path(&overrides) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(2);
         }
     };
-    let path = format_conf_path(conf_path.clone());
-    if !std::path::Path::new(&path).exists() {
+    let conf_path = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    if !path.exists() {
         if config::is_containerized() {
             eprintln!(
-                "Config file not found at {path}. Mount a valid config.toml into the container."
+                "Config file not found at {}. Mount a valid config.toml into the container.",
+                path.display()
             );
             std::process::exit(2);
         }
@@ -80,7 +80,7 @@ async fn main() {
     // Логи в stderr всегда: ошибки и 5xx — на info, в verbose — каждый
     // запрос (tower_http=debug). RUST_LOG переопределяет фильтр целиком.
     let default_filter = if cfg.verbose {
-        "info,tower_http=debug"
+        "info,ob_core::server=debug"
     } else {
         "info"
     };
@@ -99,7 +99,7 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     }
-    if !config::is_loopback_bind(&bind_addr) {
+    if !config::is_loopback_bind(&bind_addr) && cfg.user_tokens.is_none() {
         if cfg.api_token.is_some() {
             tracing::warn!(
                 "server listens on non-loopback {bind_addr}; the shared bearer token does not \
@@ -117,7 +117,7 @@ async fn main() {
 
     // MCP-серверы запускаются до HTTP: конфиг с нерабочим сервером
     // считается ошибкой запуска, а не «тихо работаем без инструментов».
-    let mcp_path = cfg.mcp_path(std::path::Path::new(&conf_path));
+    let mcp_path = cfg.mcp_path(conf_path);
     let manifest = match McpManifest::load(&mcp_path) {
         Ok(m) => m,
         Err(e) => {
@@ -146,7 +146,12 @@ async fn main() {
         "connecting to database: {}",
         config::mask_db_password(&cfg.database_url)
     );
-    let db = match database::Database::open_db(&cfg.database_url).await {
+    let connection = if std::env::var("OBSCAPE_EXTERNAL_MIGRATIONS").as_deref() == Ok("1") {
+        database::Database::connect_runtime(&cfg.database_url).await
+    } else {
+        database::Database::open_db(&cfg.database_url).await
+    };
+    let db = match connection {
         Ok(d) => d,
         Err(e) => {
             eprintln!("failed to connect to Postgres: {e}");
@@ -168,20 +173,26 @@ async fn main() {
 
     // Путь к Unix-сокету управления: явный `control_socket` из конфига
     // или `<каталог конфига>/control.sock` по умолчанию.
-    let control_path = std::path::PathBuf::from(
-        cfg.control_socket
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{conf_path}/control.sock")),
-    );
+    let control_path = cfg
+        .control_socket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| conf_path.join("control.sock"));
 
-    let state = server::AppState::with_tools(db, cfg, registry);
+    let state = match server::AppState::with_tools(db, cfg, registry) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("assistant startup failed: {e}");
+            mcp_manager.shutdown().await;
+            std::process::exit(5);
+        }
+    };
     let control_state = control::ControlState {
         assistant: state.assistant.clone(),
         overrides: overrides.clone(),
-        config_path: std::path::PathBuf::from(path.clone()),
+        config_path: path,
         socket_path: control_path.clone(),
         http_bind: bind_addr.clone(),
         allow_insecure_bind: overrides.allow_insecure_bind(),

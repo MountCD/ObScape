@@ -6,11 +6,6 @@ use sha2::{Digest as _, Sha256};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Advisory-lock key for schema setup. It serialises `open_db` between
-/// processes (and parallel tests) so concurrent `CREATE TABLE IF NOT EXISTS`
-/// cannot race on the PostgreSQL catalog.
-const SCHEMA_LOCK_KEY: i64 = 0x0B_5C_4A_9E;
-
 /// Сообщение, хранимое в БД и используемое при формировании LLM-запроса.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,7 +86,10 @@ impl LlmContentBody {
     pub fn as_text(&self) -> Option<&str> {
         match self {
             LlmContentBody::Text(s) => Some(s),
-            LlmContentBody::Parts(_) => None,
+            LlmContentBody::Parts(parts) => parts.iter().find_map(|part| match part {
+                crate::vision::LlmContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            }),
         }
     }
 
@@ -217,7 +215,7 @@ impl JsonRequestMessage {
 }
 
 #[derive(Debug, Serialize, Clone, Deserialize)]
-pub struct ContentStruc {
+pub struct MessageContent {
     time: String,
     chat_id: i64,
     user_id: i64,
@@ -233,9 +231,12 @@ pub struct ContentStruc {
     media: Vec<StoredMedia>,
 }
 
-impl ContentStruc {
+/// Старое имя для совместимости с клиентами библиотеки.
+pub type ContentStruc = MessageContent;
+
+impl MessageContent {
     pub fn new(time: String, chat_id: i64, user_id: i64, message: String) -> Self {
-        ContentStruc {
+        MessageContent {
             time,
             chat_id,
             user_id,
@@ -287,11 +288,11 @@ impl ContentStruc {
 #[derive(Debug, Serialize, Clone, Deserialize)]
 pub struct JsonMessageContent {
     role: Roles,
-    content: ContentStruc,
+    content: MessageContent,
 }
 
 impl JsonMessageContent {
-    pub fn new(role: Roles, content: ContentStruc) -> Self {
+    pub fn new(role: Roles, content: MessageContent) -> Self {
         JsonMessageContent { role, content }
     }
 }
@@ -323,7 +324,26 @@ pub fn request_hash(operation: &str, user_id: i64, body: &[u8]) -> String {
     out
 }
 
-/// Обёртка над пулом соединений PostgreSQL.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ChatSummary {
+    pub chat_id: i64,
+    pub agent: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TranscriptEntry {
+    pub id: i64,
+    pub role: String,
+    pub time: String,
+    pub message: String,
+    pub has_media: bool,
+}
+
+/// Доверенный низкоуровневый доступ к PostgreSQL.
+/// Методы export_chat, add_message, delete_message и media_by_id не проверяют
+/// владельца. Для внешних запросов используйте Assistant или проверяйте права
+/// до обращения к этим методам. Для медиа используйте media_for_user.
 ///
 /// Хранит `PgPool` (он `Clone`/`Send`/`Sync`), методы — асинхронные.
 #[derive(Debug, Clone)]
@@ -340,6 +360,14 @@ impl Database {
         Ok(Database { pool })
     }
 
+    /// Подключение после отдельной миграции. Не требует прав на DDL.
+    pub async fn connect_runtime(url: &str) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+        sqlx::query("SELECT m.turn_id, m.state, c.chat_id, i.response FROM messages m, chats c, idempotency i LIMIT 0")
+            .execute(&pool).await?;
+        Ok(Self { pool })
+    }
+
     /// Открыть (создать) базу сообщений по строке подключения.
     ///
     /// `url` — обычный Postgres URL, например:
@@ -354,125 +382,61 @@ impl Database {
         // может выдать конфликт в системном каталоге. Транзакция заодно не
         // оставляет частично применённую миграцию при ошибке.
         let mut tx = pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SCHEMA_LOCK_KEY)
+        sqlx::raw_sql(include_str!("../../db/schema.sql"))
             .execute(&mut *tx)
             .await?;
-
-        // Авто-создание таблицы при первом запуске.
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS messages (
-                id           BIGSERIAL PRIMARY KEY,
-                "time"       TEXT     NOT NULL,
-                chat_id      BIGINT   NOT NULL,
-                user_id      BIGINT   NOT NULL,
-                role         TEXT     NOT NULL,
-                message      TEXT    ,
-                tool_calls   TEXT    ,
-                tool_call_id TEXT    
-            )
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Чаты: агент закрепляется за чатом один раз, при создании.
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS chats (
-                chat_id    BIGSERIAL PRIMARY KEY,
-                user_id    BIGINT  NOT NULL,
-                agent      TEXT    NOT NULL,
-                created_at TEXT    NOT NULL
-            )
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Индекс для выборки истории чата в порядке вставки (R30): `id`
-        // BIGSERIAL монотонен, в отличие от текстовой метки времени.
-        sqlx::query(
-            r#"
-            CREATE INDEX IF NOT EXISTS messages_chat_id_idx
-                ON messages (chat_id, id)
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-        // Старый индекс нужен реперу `fail_stale_turns` (фильтр по времени).
-        sqlx::query(
-            r#"
-            CREATE INDEX IF NOT EXISTS messages_chat_time_idx
-                ON messages (chat_id, "time")
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Картинки пользователя (vision, `save_media = true`). Для баз,
-        // созданных до появления vision, колонки ещё нет — `ADD COLUMN
-        // IF NOT EXISTS` доводит схему до актуальной без ручной миграции.
-        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS media TEXT"#)
-            .execute(&mut *tx)
-            .await?;
-
-        // Tool calling: старые базы создавались без этих колонок, а
-        // `message` была NOT NULL — ответ модели с `content: null` и
-        // вызовами инструментов туда не записать.
-        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_calls TEXT"#)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_call_id TEXT"#)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(r#"ALTER TABLE messages ALTER COLUMN message DROP NOT NULL"#)
-            .execute(&mut *tx)
-            .await?;
-
-        // Состояние хода. `pending` — реплики ещё незавершённого запроса, их не
-        // нужно показывать модели; `failed` — отменённый/завершившийся
-        // ошибкой ход, оставленный для диагностики. Старые строки получают
-        // `completed` через DEFAULT.
-        sqlx::query(r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS turn_id BIGINT"#)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            r#"ALTER TABLE messages ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'completed'"#,
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(r#"CREATE INDEX IF NOT EXISTS messages_turn_idx ON messages (turn_id)"#)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            r#"CREATE INDEX IF NOT EXISTS messages_state_time_idx ON messages (state, "time")"#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        // Идемпотентность (R09): один ключ на (user_id, key). `response`
-        // заполняется после успешной операции; пока он NULL, повтор не
-        // знает результат и не должен запускать вторую генерацию.
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS idempotency (
-                user_id      BIGINT  NOT NULL,
-                key          TEXT    NOT NULL,
-                operation    TEXT    NOT NULL,
-                request_hash TEXT    NOT NULL,
-                response     TEXT,
-                created_at   TEXT    NOT NULL,
-                PRIMARY KEY (user_id, key)
-            )
-            "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
         tx.commit().await?;
         Ok(Database { pool })
+    }
+
+    pub async fn list_chats(
+        &self,
+        user: i64,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<ChatSummary>, sqlx::Error> {
+        sqlx::query_as("SELECT chat_id,agent,created_at FROM chats WHERE user_id=$1 AND chat_id>$2 ORDER BY chat_id LIMIT $3")
+            .bind(user).bind(after).bind(i64::from(limit)).fetch_all(&self.pool).await
+    }
+
+    /// Только видимые пользователю реплики. Системные инструкции, результаты
+    /// инструментов и байты изображений не входят в экспорт.
+    pub async fn transcript(
+        &self,
+        user: i64,
+        chat: i64,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<TranscriptEntry>, sqlx::Error> {
+        sqlx::query_as("SELECT m.id,m.role,m.time,coalesce(m.message,'') AS message,m.media IS NOT NULL AS has_media
+            FROM messages m JOIN chats c USING(chat_id,user_id)
+            WHERE c.user_id=$1 AND c.chat_id=$2 AND m.id>$3 AND m.state='completed'
+            AND (m.role='user' OR (m.role='assistant' AND m.tool_calls IS NULL))
+            ORDER BY m.id LIMIT $4")
+            .bind(user).bind(chat).bind(after).bind(i64::from(limit)).fetch_all(&self.pool).await
+    }
+
+    /// Удаление и сохранение ответа для повторной доставки сериализуются
+    /// даже между разными процессами. Ключ остаётся занят после удаления.
+    pub async fn delete_owned_chat(&self, user: i64, chat: i64) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(chat)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM chats WHERE user_id=$1 AND chat_id=$2")
+            .bind(user)
+            .bind(chat)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if deleted {
+            sqlx::query("UPDATE idempotency SET response=NULL WHERE user_id=$1 AND response::jsonb->>'chat_id'=$2")
+                .bind(user).bind(chat.to_string()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     /// Прочитать сообщения конкретного чата.
@@ -495,7 +459,7 @@ impl Database {
         rows.into_iter().map(MessageRow::into_message).collect()
     }
 
-    /// Прочитать системные сообщения чата плюс последние `limit` обычных —
+    /// Прочитать системные сообщения и весь текущий ход плюс последние `limit` обычных —
     /// то, что реально уходит модели. Порядок — порядок вставки (`id`),
     /// timestamp остаётся только для отображения.
     ///
@@ -509,32 +473,25 @@ impl Database {
         limit: u32,
         current_turn_id: Option<i64>,
     ) -> Result<Vec<JsonMessageContent>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, MessageRow>(
-            r#"
-            SELECT "time", chat_id, user_id, role, message, tool_calls, tool_call_id, media
-            FROM (
-                SELECT id, "time", chat_id, user_id, role, message, tool_calls, tool_call_id, media
-                FROM messages
-                WHERE chat_id = $1 AND role = 'system'
-                UNION ALL
-                SELECT id, "time", chat_id, user_id, role, message, tool_calls, tool_call_id, media
-                FROM (
-                    SELECT id, "time", chat_id, user_id, role, message, tool_calls, tool_call_id, media
-                    FROM messages
-                    WHERE chat_id = $1 AND role <> 'system'
-                      AND (state = 'completed' OR turn_id = $3)
-                    ORDER BY id DESC
-                    LIMIT $2
-                ) AS recent
-            ) AS selected
-            ORDER BY id ASC
-            "#,
-        )
-        .bind(chat_id)
-        .bind(i64::from(limit))
-        .bind(current_turn_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let start = std::time::Instant::now();
+        let mut connection = self.pool.acquire().await?;
+        let pool_wait_ms = start.elapsed().as_millis() as u64;
+        let query_start = std::time::Instant::now();
+        let rows = sqlx::query_as::<_, MessageRow>(include_str!("../../db/history.sql"))
+            .bind(chat_id)
+            .bind(i64::from(limit))
+            .bind(current_turn_id)
+            .bind(crate::agent::MAX_CONTEXT_BYTES as i64)
+            .fetch_all(&mut *connection)
+            .await;
+        tracing::info!(
+            pool_wait_ms,
+            db_ms = query_start.elapsed().as_millis() as u64,
+            success = rows.is_ok(),
+            operation = "history",
+            "database query"
+        );
+        let rows = rows?;
 
         rows.into_iter().map(MessageRow::into_message).collect()
     }
@@ -645,11 +602,24 @@ impl Database {
     /// Картинки конкретного сообщения по его `id` (роут `/v1/media/{id}`):
     /// сначала из БД (`save_media = true`), иначе — из кэша [`VisionStore`].
     pub async fn media_by_id(&self, message_id: i64) -> Result<Option<StoredMedia>, sqlx::Error> {
-        let row: Option<(Option<String>,)> =
-            sqlx::query_as(r#"SELECT media FROM messages WHERE id = $1"#)
-                .bind(message_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        self.media_for_user(message_id, None).await
+    }
+
+    /// Проверка владельца и чтение в одном запросе. None — доверенный backend.
+    pub async fn media_for_user(
+        &self,
+        message_id: i64,
+        owner: Option<i64>,
+    ) -> Result<Option<StoredMedia>, sqlx::Error> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT media FROM messages m WHERE m.id = $1 AND
+                ($2::bigint IS NULL OR (m.state = 'completed' AND EXISTS (
+                    SELECT 1 FROM chats c WHERE c.chat_id = m.chat_id AND c.user_id = $2)))",
+        )
+        .bind(message_id)
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await?;
         let Some((Some(raw),)) = row else {
             return Ok(None);
         };
@@ -729,19 +699,12 @@ impl Database {
     }
 
     /// Удалить полностью неуспешный чат вместе со всеми его строками.
-    /// Обе операции в одной транзакции: чат без system prompt (или сироты-
-    /// сообщения) не должны остаться после компенсации R08.
+    /// Внешний ключ удаляет связанные сообщения в той же транзакции.
     pub async fn delete_chat(&self, chat_id: i64) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM messages WHERE chat_id = $1")
-            .bind(chat_id)
-            .execute(&mut *tx)
-            .await?;
         sqlx::query("DELETE FROM chats WHERE chat_id = $1")
             .bind(chat_id)
-            .execute(&mut *tx)
+            .execute(&self.pool)
             .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -796,6 +759,24 @@ impl Database {
                 response,
             }),
         )
+    }
+
+    /// Не восстанавливаем содержимое удалённого чата при позднем завершении запроса.
+    pub async fn cache_chat_response(
+        &self,
+        user: i64,
+        chat: i64,
+        key: &str,
+        json: &str,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(chat)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE idempotency SET response=$3 WHERE user_id=$1 AND key=$2 AND response IS NULL AND EXISTS (SELECT FROM chats WHERE user_id=$1 AND chat_id=$4)")
+            .bind(user).bind(key).bind(json).bind(chat).execute(&mut *tx).await?;
+        tx.commit().await
     }
 
     /// Сохранить готовый HTTP-ответ для повторной доставки.
@@ -871,7 +852,7 @@ impl MessageRow {
             .unwrap_or_default();
         Ok(JsonMessageContent {
             role,
-            content: ContentStruc {
+            content: MessageContent {
                 time: self.time,
                 chat_id: self.chat_id,
                 user_id: self.user_id,
@@ -886,7 +867,7 @@ impl MessageRow {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentStruc, Database, JsonMessageContent, Roles, request_hash};
+    use super::{Database, JsonMessageContent, MessageContent, Roles, request_hash};
 
     fn test_database_url() -> Option<String> {
         match std::env::var("OBSCAPE_TEST_DATABASE_URL") {
@@ -1021,12 +1002,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_boundaries_and_database_constraints() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let db = Database::open_db(&url).await.unwrap();
+        let chat = db.create_chat(42, "agent", "2026", "sys").await.unwrap();
+        let msg = |role, user| {
+            JsonMessageContent::new(
+                role,
+                MessageContent::new("2026".into(), chat, user, "text".into()),
+            )
+        };
+        assert!(db.add_message(msg(Roles::User, 43)).await.is_err());
+        assert!(db.add_message(msg(Roles::Tool, 42)).await.is_err());
+        let turn = db.begin_turn(msg(Roles::User, 42)).await.unwrap();
+        db.add_turn_message(msg(Roles::Assistant, 42), turn)
+            .await
+            .unwrap();
+        db.complete_turn(turn).await.unwrap();
+        assert_eq!(db.export_chat_recent(chat, 1, None).await.unwrap().len(), 1);
+        assert_eq!(db.export_chat_recent(chat, 2, None).await.unwrap().len(), 3);
+        assert!(db.delete_owned_chat(42, chat).await.unwrap());
+        assert!(db.export_chat(chat).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "manual history benchmark on isolated temporary tables"]
+    async fn history_plan() {
+        let db = Database::open_db(&test_database_url().unwrap())
+            .await
+            .unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::raw_sql("CREATE TEMP TABLE messages (LIKE public.messages) ON COMMIT DROP;
+            INSERT INTO messages(id,time,chat_id,user_id,role,message,state)
+            SELECT n,'2026',1,1,CASE WHEN n=1 THEN 'system' WHEN n%2=0 THEN 'user' ELSE 'assistant' END,repeat('x',100),'completed'
+            FROM generate_series(1,100001) n;
+            CREATE INDEX base_history ON messages(chat_id,id);
+            CREATE INDEX base_turn ON messages(turn_id);
+            ANALYZE messages;").execute(&mut *tx).await.unwrap();
+        for indexed in [false, true] {
+            if indexed {
+                sqlx::raw_sql("CREATE INDEX system_history ON messages(chat_id,id) WHERE role='system';
+                    CREATE INDEX completed_history ON messages(chat_id,id) WHERE role<>'system' AND state='completed';
+                    ANALYZE messages;").execute(&mut *tx).await.unwrap();
+            }
+            let plan: Vec<String> = sqlx::query_scalar(concat!(
+                "EXPLAIN (ANALYZE, BUFFERS) ",
+                include_str!("../../db/history.sql")
+            ))
+            .bind(1_i64)
+            .bind(50_i64)
+            .bind(100002_i64)
+            .bind(8388608_i64)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            println!("indexed={indexed}\n{}", plan.join("\n"));
+        }
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn history_order_uses_insertion_order_not_wall_clock() {
         let Some(url) = test_database_url() else {
             return;
         };
         let db = Database::open_db(&url).await.expect("postgres");
-        let chat_id = unique_id();
+        let chat_id = db.create_chat(42, "primary", "2026", "sys").await.unwrap();
         // Время убывает: сортировка по `time` переставила бы реплики.
         let times = [
             "2026-01-01T00:00:05.000Z",
@@ -1037,14 +1080,14 @@ mod tests {
         for (i, time) in times.iter().enumerate() {
             let msg = JsonMessageContent::new(
                 Roles::User,
-                ContentStruc::new(time.to_string(), chat_id, 42, format!("m{i}")),
+                MessageContent::new(time.to_string(), chat_id, 42, format!("m{i}")),
             );
             db.add_message(msg).await.expect("insert message");
         }
 
         let all = db.export_chat(chat_id).await.expect("export chat");
         let texts: Vec<&str> = all.iter().map(|m| m.content.message.as_str()).collect();
-        assert_eq!(texts, ["m0", "m1", "m2", "m3"], "{texts:?}");
+        assert_eq!(texts, ["sys", "m0", "m1", "m2", "m3"], "{texts:?}");
 
         let recent = db
             .export_chat_recent(chat_id, 2, None)
@@ -1052,7 +1095,7 @@ mod tests {
             .expect("export recent");
         let texts: Vec<&str> = recent.iter().map(|m| m.content.message.as_str()).collect();
         // Последние по порядку вставки, но выведены в порядке вставки.
-        assert_eq!(texts, ["m2", "m3"], "{texts:?}");
+        assert_eq!(texts, ["sys", "m2", "m3"], "{texts:?}");
     }
 
     #[test]

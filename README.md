@@ -1,34 +1,86 @@
 # ObScape
 > The core to integrate AI into your project easily.
-## Installation:
-### Local:
-1. Clone this repo ```git clone https://github.com/mountcd/obscape```
-2. Build project with `cargo build -r`
-3. Run the http server with `cargo run -p ob_core` (Add ` -- --verbose` for verbose mode)
-4. Make your config in opened text redactor or open file manually in `~/.config/obscape/config.toml`
-5. Put secrets into `.env` in the working directory (see `.env.example`): `OBSISTENT_AGENT_<NAME>_API_KEY` for each agent, optionally `OBSISTENT_DATABASE`. They override `api_key` / `database_url` from `config.toml`. A `.env` in the current directory or its nearest parent is loaded; a missing file is ignored, but a read/parse error stops startup.
-6. Launch server again. By default it listens on `127.0.0.1:11080` only.
-### Docker:
-> Ensure what you have `docker` and `docker-compose` (docker-compose v2, not v1)
-1. Clone this repo ```git clone https://github.com/mountcd/obscape```
-2. Put a ready `config.toml` in the project directory (leave `api_key` empty). The container must be reachable through its published port, so set `http_bind = "0.0.0.0:11080"`; with a non-loopback bind an `api_token` is required.
-3. `cp .env.example .env` and fill in `POSTGRES_PASSWORD`, `OBSISTENT_API_TOKEN` and `OBSISTENT_AGENT_<NAME>_API_KEY`
-4. Build project with `docker compose build`
-5. Run project with `docker compose up`
+## Quick start
 
-> Compose publishes the port on `127.0.0.1` only. For remote access, put a TLS reverse proxy/tunnel in front; do not expose the container port directly. The same applies to a local `http_bind = "0.0.0.0:11080"`: it is a non-loopback bind, so a token is mandatory. `stop_grace_period: 240s` leaves room for a full request (120 s agent timeout + 60 s slack) plus MCP/database shutdown; do not lower it below the request budget.
+Run these commands from the repository root. The [example configuration](config.example.toml) uses an OpenAI-compatible endpoint. Choose a model available to your account or follow [Backends](#backends) for Ollama. A real chat request can incur provider charges.
 
-> If `docker ps` answers `permission denied while trying to connect to the docker API`, your user is in the `docker` group but the current session has no token for it — log in again (or use `newgrp docker` / `sudo docker`).
+### Docker Compose
 
-Two access details worth knowing:
-- **Model on the host**: inside the container `127.0.0.1` is the container itself. Compose maps `host.docker.internal` for you, so use `api_url = "http://host.docker.internal:1234"` — and make the model server listen on `0.0.0.0`, not only `127.0.0.1`, or the connection will be refused at the host.
-- **Control socket**: it is created in the config directory (`/home/obscape/control.sock` in the container, `:rw` — only `config.toml` is mounted read-only). To reach it from the host, additionally mount a writable directory, e.g. `- "./.control:/home/obscape/.control"` with `control_socket = "/home/obscape/.control/control.sock"`.
+Install Docker Engine and Compose v2.24 or newer for optional `env_file` support. For a fresh installation, copy the examples once.
+
+```sh
+cp config.example.toml config.toml
+cp .env.example .env
+chmod 600 .env
+```
+
+Set independent random values for `POSTGRES_PASSWORD` and `OBSCAPE_APP_PASSWORD`. Set `OBSISTENT_AGENT_PRIMARY_API_KEY` and `OBSISTENT_API_TOKEN` in `.env`. Use a unique random token. For personal access, use `user_tokens` instead of the shared token as described below. Keep secrets in the environment and make the mounted configuration readable by the container's `obscape` account.
+
+```sh
+docker compose config --quiet
+docker compose up --build -d --wait
+curl --fail http://127.0.0.1:11080/v1/health
+```
+
+Compose starts PostgreSQL 16, runs the one-shot `migrate` service and starts the core once migration succeeds. Reserve this database and the cluster roles `obscape_owner` and `obscape_app` for one deployment. The migration uses the bootstrap account to provision roles, revoke public schema creation from PUBLIC and transfer the three application tables to the non-login owner. The owner applies `db/schema.sql`. The core receives only the runtime database credentials, the shared token and the primary agent key. Put additional agent keys in an optional private `.env.core` file. Do not copy the full `.env` there.
+
+The runtime role has table and sequence privileges for chat operations. It cannot change the schema. The core checks database readiness via `/v1/health`. The sample binds to `0.0.0.0:11080` inside the container. Only host loopback is published. Put a TLS proxy in front for remote access.
+
+Use the literal password in `.env`, for example `POSTGRES_PASSWORD='change%41/me?#@'`. Single quotes prevent Compose interpolation. The server receives separate user, password and database values and encodes them once for SQLx. A manually supplied connection URL must already be URL-encoded. Changing either password in `.env` alone does not rotate existing roles. To rotate the application password, stop the core, use `\password obscape_app` in an administrative psql session, update `OBSCAPE_APP_PASSWORD` and recreate the core.
+
+### Local Linux
+
+Install Rust via rustup (pinned toolchain 1.100.1, minimum supported 1.94.0) with Cargo, a C compiler, pkg-config, OpenSSL development headers and PostgreSQL. For development checks install rustfmt and Clippy. Python 3 is required for the MCP mock tests. Create a database and give the application role permission to create and alter its tables.
+
+1. Copy the examples as above. Set `http_bind = "127.0.0.1:11080"` in `config.toml` for local use.
+2. Provide `OBSISTENT_DATABASE` with a PostgreSQL connection URL in `.env` and set the API credentials. Real environment variables take precedence over the nearest `.env` in the working directory or a parent directory.
+3. Run `cargo run --locked -p ob_core -- --config-file ./config.toml --print-config` to validate, then remove `--print-config` to serve requests.
+
+The default location is `~/.config/obscape/config.toml`. To generate a template there, run `cargo run -p ob_core -- --init`. Edit the template and set `autogenerated = false` before starting. Use one path option at a time.
+
+| Option | Meaning |
+| --- | --- |
+| `--config-dir DIR` or `--config DIR` | Read or create `DIR/config.toml`. `OBSISTENT_CONFIG` is the fallback directory. |
+| `--config-file FILE` | Use the exact path for startup, initialization and control socket reloads. Relative MCP paths and the default control socket follow the file's parent. |
+| `--database URL` | Overrides `OBSISTENT_DATABASE`, which overrides TOML `database_url`. At least one source is required. Prefer the environment for secrets. |
+
+Agent keys map to uppercase `OBSISTENT_AGENT_<NAME>_API_KEY` with punctuation replaced by underscores. Rename conflicting agents such as `a-b` and `a_b` or `primary` and `PRIMARY`. Startup and reload reject these conflicts even for disabled agents.
+
+### Updating an existing database
+
+1. Stop the core and keep PostgreSQL running. Save a private backup. For Compose, run the following from the project directory.
+
+```sh
+docker compose stop ob_core
+umask 077
+docker compose exec -T db sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > ../obscape.dump
+```
+
+2. Verify the dump in a separate, empty test database. For example, run `pg_restore --exit-on-error --no-owner --no-acl -d obscape_restore ../obscape.dump` and compare row counts. Reapply grants with the migration job when restoring to a new deployment.
+3. For upgrades from an older Compose file, add a new `OBSCAPE_APP_PASSWORD` and move extra agent keys to `.env.core`. Keep the same data volume, bootstrap credentials and PostgreSQL major version. Run `docker compose up --build -d --wait` and inspect `docker compose logs migrate` if migration fails. The application starts only after the transaction commits.
+4. For a local process, startup applies the same schema inside a transaction by default. When an administrator manages migrations separately, set `OBSCAPE_EXTERNAL_MIGRATIONS=1` and provide a restricted runtime URL. Verify `GET /v1/health` before resuming traffic.
+
+### Build and release checks
+
+The Rust toolchain and Docker base images are pinned. Run `cargo build --locked` and `cargo test --locked`. CI also checks the minimum Rust version, runs cargo-audit against RustSec and builds the release image. For an isolated lifecycle check, run `docker build -t ob_core:latest .` and then `python3 scripts/compose_smoke.py`. This creates a temporary Compose project, checks database privileges, sends SIGTERM during a mocked completion and verifies the persisted result before deleting its own test volume.
+
 ## How to use it
-If `OBSISTENT_API_TOKEN` (or `api_token` in `config.toml`) is set, every `/v1/chat/*` request must carry `Authorization: Bearer <token>`. `/v1/health` is always open and returns `503` when the database is unreachable.
+When authentication is enabled, every request to `/v1/chat/*`, `/v1/chats`, `/v1/chats/*` or `/v1/media/*` must carry `Authorization: Bearer <token>`. `/v1/health` is always open and returns `503` when the database is unreachable.
 
 The default `http_bind` is `127.0.0.1:11080`. Binding to a non-loopback address without a token is refused at startup; `--allow-insecure-bind` exists only for deliberate, isolated debugging and should not be used on a reachable network.
 
-**Trust boundary:** the API is designed for a trusted backend, not for direct use by untrusted end users. The shared bearer token proves knowledge of one secret, but `user_id` is taken from the request body and is not tied to any authenticated subject. Anyone holding the token can claim another `user_id` and, with a known/guessed `chat_id`, continue that user's chat. If you need multi-user isolation, authenticate each user yourself and keep the core behind that service, or replace the body-supplied `user_id` with a server-derived subject. Use HTTPS at a reverse proxy in front of the core; the token must not cross an untrusted network in plaintext.
+**Personal access.** Set `user_tokens` at the top of `config.toml`, before any TOML tables. Replace each placeholder with a different high-entropy secret, for example 32 random bytes encoded as hex. Restrict file access to the server account and use HTTPS.
+
+```toml
+user_tokens = [
+  { user_id = 1, token = "***" },
+  { user_id = 2, token = "***" },
+]
+```
+
+The list must be nonempty. Tokens must be unique visible ASCII strings without spaces. The server rejects the placeholder, duplicate tokens and any simultaneous shared token (including `OBSISTENT_API_TOKEN`). Remove that environment variable when switching modes. Keep sending `user_id` in JSON. Missing or unknown credentials return `401`, and a mismatched ID returns `403` before replay or streaming. Each user can retrieve only their own completed, persisted images. Other images return `404`. Rotate secrets with a config reload. Never reassign an ID that owns existing chats.
+
+**Trusted backend.** The shared `api_token` (overridden by `OBSISTENT_API_TOKEN`) lets the caller choose any `user_id` and read any stored image. Keep it private to the backend. With neither mode configured, chat and media routes are open.
 
 **Safe retries:** send an `Idempotency-Key` header with each non-streaming `/v1/chat/new` or `/v1/chat/message` request (1–255 visible ASCII chars, e.g. a UUID). The key is scoped by `user_id`; the server stores the exact body hash and the completed response. Repeating the same key and body replays the saved response without calling the model again. Reusing the key with a different body or operation returns `409`, as does repeating while the first request is still in progress. An explicit upstream error releases the key so you can retry. Without a key, do **not** automatically retry a request whose result is unknown — the turn may already be paid for and saved. `Idempotency-Key` is rejected for `stream=true` requests: an SSE stream cannot be replayed from a stored response.
 
@@ -52,13 +104,59 @@ The default `http_bind` is `127.0.0.1:11080`. Binding to a non-loopback address 
 }
 ```
 
-Both endpoints take two optional fields:
+Both endpoints accept these optional fields.
 
 | field | meaning |
 | --- | --- |
 | `image` | a `data:image/<mime>;base64,...` URL or a bare base64 string (`png` / `jpeg` / `webp` / `gif`, up to 5 MiB). See [Vision](#vision-images). |
 | `save_media` | `false` (default) keeps the image only in a `/tmp` cache; `true` also stores it in the database so the chat survives a cache wipe and a restart. |
 | `stream` | `true` returns the answer as a Server-Sent Events stream instead of one JSON body. |
+
+Send chat requests with `Content-Type: application/json`. Missing or unsupported media types return 415. An invalid agent selection returns HTTP 400 with this body.
+
+```json
+{"code":"bad_request","message":"unknown or disabled agent","request_id":17,"error":"unknown or disabled agent"}
+```
+
+The numeric `request_id` matches the `X-Request-Id` header. `error` mirrors `message` for older clients. Router failures, body limits, and terminal SSE errors use the same fields. A request deadline returns 408. An upstream transport timeout before streaming starts returns 504.
+
+## Chat history and retention
+
+| Method and path | Result |
+| --- | --- |
+| `GET /v1/chats?user_id=7&limit=20&after=0` | Chat IDs, agent names and creation times |
+| `GET /v1/chats/42?user_id=7&limit=20&after=0` | Completed user messages and final assistant replies with ID, time, text and a media flag |
+| `DELETE /v1/chats/42?user_id=7` | Permanently deletes the chat and its rows, returning `{"deleted":true}` |
+
+Both GET endpoints return `{"items":[...],"next_after":...}` in ascending ID order. Pass the last cursor as `after` until it is null. The default page size is 20 and the allowed range is 1–50. The transcript excludes system prompts, tool traffic, and image bytes. For a saved image use its message ID with the media endpoint.
+
+Use personal tokens for direct user access. A mismatched user ID returns 403. A missing chat or a chat belonging to someone else returns 404. Shared credentials or unauthenticated local access trust the caller to choose any user ID, including for deletion.
+
+Chats remain until explicitly deleted. Deletion waits for the current turn within this server process. Saved media rows and cached replay responses are removed. Idempotency keys stay reserved (409). Temporary image files expire under the media cache policy. Backups have their own retention. Agent removal leaves history readable and deletable. Continuing a chat with an unavailable agent returns 409.
+
+Run the schema migration before serving requests. Back up the database first. Legacy messages with one unambiguous owner and no chat receive a read-only chat with an empty agent name. Conflicting owners, invalid roles or malformed tool/media arrays abort the transaction. Resolve the affected data before retrying. The existing text encoding for JSON and UTC times is retained.
+
+## Provider failures
+
+Provider HTTP failures keep the public 502 status. The `code` field distinguishes `provider_credentials`, `provider_context_limit`, `provider_rejected`, `provider_temporary` and `provider_rate_limited`. Only an explicit provider 429 sets `retryable: true`. A numeric Retry-After is forwarded in seconds as a header and `retry_after_secs`. The core and Python client never retry automatically. A timeout or interrupted stream may already have incurred charges. Check tool side effects before repeating a multi-step turn.
+
+## Rust API migration
+
+Use `Assistant::try_new(db, cfg)?`. Both `with_tools` and `with_media_store` also return `Result`. Creation and reload validate the supplied configuration without reading environment variables again. TOML rejects unknown fields. Enable at least one agent. Without a main agent, specify the agent on each new chat. Use `ToolOutcome::result()` and `error()` or match on `outcome`. The old `ContentStruc` name remains an alias for `MessageContent`.
+
+## Limits and diagnostics
+
+Each HTTP server admits 8 active chat requests and 16 waiting requests. A full queue returns `503`. Personal access also limits each authenticated user to 4 requests across both groups (`429`). Shared credentials use only the global limit. Admission happens before body parsing and includes retries. Streams hold their slot until completion or disconnect.
+
+- Use public `GET /v1/live` for liveness and `GET /v1/health` for database readiness.
+- Each serialized model request has an 8 MiB limit including images and tool definitions. Older turns are dropped as units. The current turn can exceed `history_limit` to keep tool calls and results together. If system instructions and the current turn cannot fit, the server returns `413`. The model's own token window may be smaller.
+- Each upstream response has a 2 MiB limit including streaming framing. Error bodies have a 4 KiB limit. Oversized responses, invalid text, and incomplete streams fail the turn. OpenAI streams must end with `[DONE]` and Ollama streams with `done: true`.
+- NUL in user text and an unknown or disabled agent on chat creation return `400`. A previously assigned agent that is now unavailable returns `409`.
+- For `500` or `502`, use the `X-Request-Id` response header to find the corresponding server log within that process. The same ID covers SSE failures.
+
+Structured tracing events report queue wait, active and waiting requests, history pool wait and query times, context bytes, model latency, upstream status and token counts when supplied by the provider. Durations use milliseconds. Stream latency includes time spent waiting for consumption. Correlate by request and turn IDs without using them as metric labels.
+
+Verbose mode reports metadata. For short-lived local diagnosis with synthetic data, `OBSCAPE_DUMP_CONTEXT=1` prints up to 2,048 characters of user and assistant text per model request to stderr. It skips system prompts, tool payloads and images, masks configured secrets and filters credential-like lines. Arbitrary sensitive text may remain. Restrict log access and retention and unset the variable after diagnosis.
 
 ## Streaming
 Add `?stream=true`, send `"stream": true` in the body, or set `Accept: text/event-stream`. The same request then answers with SSE: one event per generated chunk, then a final one that mirrors the plain response.
@@ -76,7 +174,7 @@ data: {"delta":" two"}
 data: {"chat_id":3,"time":1792487719,"message":"one two ...","tools":[],"done":true}
 ```
 
-An SSE keep-alive comment is sent every 15 s so proxies do not drop an idle stream. If the upstream fails *before* the stream starts, you get a normal JSON error with the matching status (`502` for LLM failures) — the stream only begins once the first bytes actually flow. If it breaks mid-stream, the stream emits `data: {"error":"..."}` and the user message is rolled back, exactly like the non-streaming path. Either way the assistant reply is written to the database **once, at the end**, not incrementally.
+An SSE keep-alive comment is sent every 15 s so proxies do not drop an idle stream. If the upstream fails *before* the stream starts, you get a normal JSON error with the matching status (`502` for upstream failures, `504` for transport timeouts) — the stream starts after upstream response headers are accepted. If it breaks mid-stream, the stream emits a terminal error with the fields shown above and the user message is rolled back, exactly like the non-streaming path. Either way the assistant reply is written to the database **once, at the end**, not incrementally.
 
 ## Vision (images)
 `image` accepts a data URL or bare base64. The core sniffs the format from the file signature (a `data:` MIME that contradicts the bytes is rejected), caches the file under `<tmp>/obscape-media/<sha256>` with `0600` rights and drops entries after 24 h. Then it sends the image to the model as an OpenAI `image_url` part (or as base64 for Ollama) on every request that includes it.
@@ -84,7 +182,7 @@ An SSE keep-alive comment is sent every 15 s so proxies do not drop an idle stre
 - **Temporary chat** (`save_media` false/omitted): the image lives only in that cache — nothing is written to the database.
 - **Persistent chat** (`save_media: true`): the base64 is also stored in `messages.media`, so the picture can be replayed later.
 
-`GET /v1/media/{message_id}` serves the image back (from the database first, then from the cache), protected by the same bearer token as the chat routes. `messages.media` is added automatically on startup (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`).
+`GET /v1/media/{message_id}` serves the image back (from the database, with a cache fallback only outside personal mode), protected by the same bearer token as the chat routes. `messages.media` is added automatically on startup (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`).
 
 ```bash
 IMG=$(python3 -c 'import base64;print(base64.b64encode(open("cat.png","rb").read()).decode())')
@@ -102,14 +200,14 @@ backend = "openai"
 api_url = "https://api.openai.com/v1/chat/completions"
 api_key = "..."        # or OBSISTENT_AGENT_<NAME>_API_KEY in .env
 
-# Local Ollama via ollama-rs: api_url is the server address, no key needed
+# Local Ollama via /api/chat: api_url is the server address, no key needed
 backend = "ollama"
 model_id = "llama3"
 api_url = "http://127.0.0.1:11434"
 api_key = ""
 ```
 
-`timeout_secs` is per agent and applies to both backends.
+`timeout_secs` covers the entire upstream request including streaming on both backends.
 
 ## Tools and MCP
 
@@ -137,7 +235,7 @@ Tools are opt-in per agent. Only `Approve` tools are advertised to the model and
 tools = { echo = "Approve", time = "Deny", files__read_file = "Ask" }
 ```
 
-A tool-enabled agent cannot use SSE (`400` before anything is stored), and Ollama agents with tools are rejected with a clear error. Each turn allows at most 4 model rounds and 8 tool calls per round, with a 30 s timeout and a 16 KiB cap per result. The JSON response reports what happened in `tools`:
+A tool-enabled agent cannot use SSE (`400` before anything is stored), and Ollama agents with tools are rejected with a clear error. Each turn allows at most 4 model rounds and 8 tool calls per round, with a 30 s timeout and a 16,384-character cap per result. The JSON response reports what happened in `tools`:
 
 ```json
 {
@@ -145,7 +243,7 @@ A tool-enabled agent cannot use SSE (`400` before anything is stored), and Ollam
   "time": 1792487719,
   "message": "Here is the answer.",
   "tools": [
-    {"call_id": "call_1", "name": "echo", "result": {"echo": "hi"}}
+    {"call_id": "call_1", "name": "echo", "result": "{\"echo\":\"hi\"}"}
   ]
 }
 ```
@@ -153,7 +251,7 @@ A tool-enabled agent cannot use SSE (`400` before anything is stored), and Ollam
 Failures (including `Deny`/`Ask`) instead produce `{"call_id":"...","name":"...","error":"..."}`. The call and its result are also written to the chat history so the model sees them on the next round; if the turn fails fatally, all of its messages are rolled back. MCP servers are trusted local processes — grant `Approve` only to tools you are willing to run unattended.
 
 ## Live config reload (Unix socket)
-The core keeps a Unix socket with `0600` rights — by default `~/.config/obscape/control.sock`, overridable with `control_socket` in `config.toml`. One JSON command per connection, one JSON line back:
+The core keeps a Unix socket with `0600` rights — by default `control.sock` alongside the selected configuration, overridable with `control_socket` in `config.toml`. One JSON command per connection, one JSON line back:
 
 ```text
 {"cmd":"ping"}                  -> {"ok":true,"service":"obscape"}

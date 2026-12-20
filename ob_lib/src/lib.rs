@@ -1,7 +1,7 @@
 pub use ob_common;
 use ob_common::agent::{self, DeltaStream, LlmReply};
 use ob_common::config::{Config, ToolRights};
-use ob_common::database::{ContentStruc, Database, JsonMessageContent, Roles, ToolCall};
+use ob_common::database::{Database, JsonMessageContent, MessageContent, Roles, ToolCall};
 use ob_common::time::now_iso;
 use ob_common::tools::executor::{ToolInvocation, ToolOutcome};
 use ob_common::tools::registry::ToolRegistry;
@@ -92,16 +92,85 @@ pub enum ObScapeError {
     Llm(ob_common::agent::AgentError),
     BadRequest(String),
     Internal(String),
+    ChatAgentUnavailable,
 }
 
 impl std::fmt::Display for ObScapeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ObScapeError::ChatAgentUnavailable => f.write_str("chat agent is no longer available"),
             ObScapeError::Db(e) => write!(f, "db error: {e}"),
             ObScapeError::Llm(e) => write!(f, "llm error: {e}"),
             ObScapeError::BadRequest(m) | ObScapeError::Internal(m) => write!(f, "{m}"),
         }
     }
+}
+
+/// Только проверенные метаданные: ошибки драйверов могут содержать SQL,
+/// URL с ключами и данные пользователя.
+pub fn database_cause(e: &sqlx::Error) -> String {
+    match e {
+        sqlx::Error::Database(db) => format!("database SQLSTATE {}", db.code().unwrap_or_default()),
+        sqlx::Error::PoolTimedOut => "database pool timeout".into(),
+        sqlx::Error::PoolClosed => "database pool closed".into(),
+        sqlx::Error::Io(e) => format!("database IO {:?}", e.kind()),
+        sqlx::Error::Protocol(_) => "database protocol error".into(),
+        sqlx::Error::RowNotFound => "database row not found".into(),
+        _ => "database driver error".into(),
+    }
+}
+
+impl ObScapeError {
+    pub fn diagnostic(&self) -> String {
+        use agent::AgentError::*;
+        match self {
+            Self::Db(e) => database_cause(e),
+            Self::Llm(e) => match e {
+                Upstream { status, .. } => format!("upstream HTTP {status}"),
+                Http(e) if e.is_timeout() => "upstream timeout".into(),
+                Http(e) if e.is_connect() => "upstream connection failed".into(),
+                Http(_) => "upstream transport failure".into(),
+                Json(e) => format!(
+                    "upstream JSON {:?} at {}:{}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                ),
+                ToolCall(_) => "invalid tool call".into(),
+                TruncatedResponse(_) => "incomplete upstream response".into(),
+                Other(_) => "upstream failure".into(),
+                NotFound(_) | Disabled(_) => "unavailable agent".into(),
+                EmptyResponse | ResponseTooLarge | ContextTooLarge | InvalidText => e.to_string(),
+            },
+            Self::Internal(_) => "internal operation failed".into(),
+            Self::BadRequest(_) => "invalid request".into(),
+            Self::ChatAgentUnavailable => self.to_string(),
+        }
+    }
+}
+
+pub const MAX_MESSAGE_CHARS: usize = 16 * 1024;
+
+pub fn validate_chat_id(chat_id: i64) -> Result<(), ObScapeError> {
+    if chat_id <= 0 {
+        return Err(ObScapeError::BadRequest("chat_id must be positive".into()));
+    }
+    Ok(())
+}
+
+pub fn validate_message_text(message: &str) -> Result<(), ObScapeError> {
+    if message.trim().is_empty() {
+        return Err(ObScapeError::BadRequest("message is empty".into()));
+    }
+    if message.chars().nth(MAX_MESSAGE_CHARS).is_some() {
+        return Err(ObScapeError::BadRequest(format!(
+            "message is too long (max {MAX_MESSAGE_CHARS} chars)"
+        )));
+    }
+    if message.contains('\0') {
+        return Err(ObScapeError::BadRequest("message contains NUL".into()));
+    }
+    Ok(())
 }
 
 impl std::error::Error for ObScapeError {
@@ -134,6 +203,7 @@ impl MediaInput {
 pub enum StreamEvent {
     /// Очередная порция текста.
     Delta(String),
+    Error(ObScapeError),
     /// Конец ответа; текст уже записан в БД.
     Done(StreamOut),
 }
@@ -175,17 +245,25 @@ pub struct Assistant {
 }
 
 impl Assistant {
-    pub fn new(db: Database, cfg: Config) -> Self {
+    pub fn try_new(db: Database, cfg: Config) -> Result<Self, ObScapeError> {
         Self::with_media_store(db, cfg, VisionStore::default())
     }
 
-    /// Как [`Assistant::new`], но с реестром инструментов из `mcp.json`.
-    pub fn with_tools(db: Database, cfg: Config, tools: ToolRegistry) -> Self {
+    /// Как [`Assistant::try_new`], но с реестром инструментов из `mcp.json`.
+    pub fn with_tools(
+        db: Database,
+        cfg: Config,
+        tools: ToolRegistry,
+    ) -> Result<Self, ObScapeError> {
         Self::with_media_and_tools(db, cfg, VisionStore::default(), tools)
     }
 
-    /// Как [`Assistant::new`], но с явным кэшем медиа (нужно тестам).
-    pub fn with_media_store(db: Database, cfg: Config, media: VisionStore) -> Self {
+    /// Как [`Assistant::try_new`], но с явным кэшем медиа (нужно тестам).
+    pub fn with_media_store(
+        db: Database,
+        cfg: Config,
+        media: VisionStore,
+    ) -> Result<Self, ObScapeError> {
         Self::with_media_and_tools(db, cfg, media, ToolRegistry::new())
     }
 
@@ -194,7 +272,8 @@ impl Assistant {
         cfg: Config,
         media: VisionStore,
         tools: ToolRegistry,
-    ) -> Self {
+    ) -> Result<Self, ObScapeError> {
+        let cfg = Self::validated(cfg)?;
         // Общий таймаут запроса задаётся per-agent в `make_request_with`;
         // здесь — страховочный дефолт и таймаут на установку соединения.
         let http = reqwest::Client::builder()
@@ -203,15 +282,21 @@ impl Assistant {
             ))
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
-            .expect("failed to build HTTP client");
-        Self {
+            .map_err(|_| ObScapeError::Internal("failed to build HTTP client".into()))?;
+        Ok(Self {
             db: Arc::new(db),
             cfg: RwLock::new(Arc::new(cfg)),
             http: Arc::new(http),
             media,
             tools: Arc::new(tools),
             chat_locks: Arc::new(ChatLocks::new()),
-        }
+        })
+    }
+
+    fn validated(cfg: Config) -> Result<Config, ObScapeError> {
+        ob_common::config::ValidatedConfig::try_from(cfg)
+            .map(|v| v.into_inner())
+            .map_err(|e| ObScapeError::BadRequest(e.to_string()))
     }
 
     /// Кэш медиа — нужен серверу для отдачи `/v1/media/{id}`.
@@ -223,21 +308,46 @@ impl Assistant {
     /// код мог спокойно работать с ним, пока идёт запрос к апстриму,
     /// даже если в этот момент конфиг перезагрузили.
     pub fn config(&self) -> Arc<Config> {
-        self.cfg.read().expect("config lock poisoned").clone()
+        self.cfg
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Применить новый конфиг. Пул соединений создаётся один раз при
     /// старте, поэтому смена `database_url` отклоняется — для неё нужен
     /// рестарт.
     pub fn replace_config(&self, cfg: Config) -> Result<(), ObScapeError> {
+        let cfg = Self::validated(cfg)?;
         let current = self.config();
+        if cfg.http_bind != current.http_bind
+            || cfg.control_socket != current.control_socket
+            || cfg.mcp_file != current.mcp_file
+        {
+            return Err(ObScapeError::BadRequest(
+                "changing http_bind, control_socket or mcp_file requires restart".into(),
+            ));
+        }
         if cfg.database_url != current.database_url {
             return Err(ObScapeError::BadRequest(
                 "database_url cannot be changed at runtime (restart required)".into(),
             ));
         }
-        *self.cfg.write().expect("config lock poisoned") = Arc::new(cfg);
+        *self
+            .cfg
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(cfg);
         Ok(())
+    }
+
+    /// Удаление ждёт завершения активного хода этого чата в данном процессе.
+    pub async fn delete_chat(&self, user: i64, chat: i64) -> Result<bool, ObScapeError> {
+        validate_chat_id(chat)?;
+        let _lock = self.chat_locks.lock(chat).await;
+        self.db
+            .delete_owned_chat(user, chat)
+            .await
+            .map_err(ObScapeError::Db)
     }
 
     /// Создать новый чат: агент указывается только здесь и закрепляется за чатом.
@@ -253,18 +363,17 @@ impl Assistant {
         media: Vec<MediaInput>,
     ) -> Result<(i64, Reply), ObScapeError> {
         let cfg = self.config();
+        validate_message_text(&message)?;
         let a_cfg = self.prepare_agent(&cfg, agent)?;
 
         // Чат и его системный промпт (shared + personality) создаются
         // одной транзакцией.
         let now = now_iso();
         let sys_prompt = a_cfg.cfg.merge_config(&cfg.shared_prompt);
-        let res_chat = ob_common::vdbg!(
-            &cfg,
-            self.db
-                .create_chat(user_id, a_cfg.name(), &now, &sys_prompt)
-                .await
-        );
+        let res_chat = self
+            .db
+            .create_chat(user_id, a_cfg.name(), &now, &sys_prompt)
+            .await;
         let chat_id = res_chat.map_err(ObScapeError::Db)?;
         vlog!(&cfg, "chat {chat_id} created for agent `{}`", a_cfg.name());
 
@@ -297,6 +406,7 @@ impl Assistant {
         media: Vec<MediaInput>,
     ) -> Result<ChatStream, ObScapeError> {
         let cfg = self.config();
+        validate_message_text(&message)?;
         let a_cfg = self.prepare_agent(&cfg, agent)?;
         // Инструменты в SSE пока не поддерживаются — отказываем до того,
         // как в БД останется пустой чат.
@@ -304,12 +414,10 @@ impl Assistant {
 
         let now = now_iso();
         let sys_prompt = a_cfg.cfg.merge_config(&cfg.shared_prompt);
-        let res_chat = ob_common::vdbg!(
-            &cfg,
-            self.db
-                .create_chat(user_id, a_cfg.name(), &now, &sys_prompt)
-                .await
-        );
+        let res_chat = self
+            .db
+            .create_chat(user_id, a_cfg.name(), &now, &sys_prompt)
+            .await;
         let chat_id = res_chat.map_err(ObScapeError::Db)?;
         vlog!(&cfg, "chat {chat_id} created for agent `{}`", a_cfg.name());
 
@@ -335,6 +443,8 @@ impl Assistant {
         message: String,
         media: Vec<MediaInput>,
     ) -> Result<Reply, ObScapeError> {
+        validate_chat_id(chat_id)?;
+        validate_message_text(&message)?;
         let _lock = self.chat_locks.lock(chat_id).await;
         self.send_message_inner(user_id, chat_id, message, media)
             .await
@@ -382,6 +492,8 @@ impl Assistant {
         message: String,
         media: Vec<MediaInput>,
     ) -> Result<ChatStream, ObScapeError> {
+        validate_chat_id(chat_id)?;
+        validate_message_text(&message)?;
         let lock = self.chat_locks.lock(chat_id).await;
         self.send_message_stream_inner(user_id, chat_id, message, media, lock, false)
             .await
@@ -408,13 +520,13 @@ impl Assistant {
             .save_user_message(&cfg, chat_id, user_id, &message, media)
             .await?;
 
-        let history = ob_common::vdbg!(
-            &cfg,
-            self.db
-                .export_chat_recent(chat_id, cfg.history_limit, Some(turn_id))
-                .await
-        )
-        .map_err(ObScapeError::Db)?;
+        let history = match self.export_history(&cfg, chat_id, turn_id).await {
+            Ok(history) => history,
+            Err(e) => {
+                rollback_turn(&self.db, turn_id, "stream history").await;
+                return Err(e);
+            }
+        };
 
         // Ошибка установления соединения — отдаём сразу, чтобы хэндлер
         // успел ответить корректным HTTP-статусом, а не начатым потоком.
@@ -444,7 +556,7 @@ impl Assistant {
         let max_age =
             ob_common::config::request_timeout(cfg) + ob_common::config::STALE_TURN_MARGIN;
         if let Err(e) = self.db.fail_stale_turns(max_age).await {
-            vlog!(cfg, "failed to reap stale turns: {e}");
+            vlog!(cfg, "failed to reap stale turns: {}", database_cause(&e));
         }
     }
 
@@ -463,7 +575,8 @@ impl Assistant {
             })?,
         };
         // Проверяем агента до того, как что-либо записывать в БД.
-        let a_cfg = agent::resolve_agent(cfg, &name).map_err(ObScapeError::Llm)?;
+        let a_cfg = agent::resolve_agent(cfg, &name)
+            .map_err(|_| ObScapeError::BadRequest("unknown or disabled agent".into()))?;
         Ok(NamedAgent { name, cfg: a_cfg })
     }
 
@@ -474,10 +587,14 @@ impl Assistant {
         chat_id: i64,
         user_id: i64,
     ) -> Result<NamedAgent, ObScapeError> {
-        let name = ob_common::vdbg!(&cfg, self.db.chat_agent_for_user(chat_id, user_id).await)
+        let name = self
+            .db
+            .chat_agent_for_user(chat_id, user_id)
+            .await
             .map_err(ObScapeError::Db)?
             .ok_or_else(|| ObScapeError::BadRequest(format!("unknown chat_id: {chat_id}")))?;
-        let a_cfg = agent::resolve_agent(cfg, &name).map_err(ObScapeError::Llm)?;
+        let a_cfg =
+            agent::resolve_agent(cfg, &name).map_err(|_| ObScapeError::ChatAgentUnavailable)?;
         Ok(NamedAgent { name, cfg: a_cfg })
     }
 
@@ -496,23 +613,25 @@ impl Assistant {
         for m in &media {
             self.media
                 .store(&m.image)
-                .map_err(|e| ObScapeError::BadRequest(e.to_string()))?;
+                .map_err(|e| ObScapeError::Internal(e.to_string()))?;
             if m.save {
                 stored.push(StoredMedia::from_input(&m.image));
             }
         }
         // Ошибка вытеснения кэша не должна ломать запрос.
         if let Err(e) = self.media.evict_expired() {
-            vlog!(&cfg, "media evict failed: {e}");
+            vlog!(&cfg, "media eviction failed: {:?}", e.kind());
         }
 
         let now = now_iso();
         let msg = JsonMessageContent::new(
             Roles::User,
-            ContentStruc::new(now, chat_id, user_id, message.to_string()).with_media(stored),
+            MessageContent::new(now, chat_id, user_id, message.to_string()).with_media(stored),
         );
-        let res = self.db.begin_turn(msg).await;
-        ob_common::vdbg!(&cfg, res).map_err(ObScapeError::Db)
+        let turn_id = self.db.begin_turn(msg).await.map_err(ObScapeError::Db)?;
+        tracing::info!(chat_id, turn_id, "turn started");
+        tracing::Span::current().record("turn_id", turn_id);
+        Ok(turn_id)
     }
 
     /// Сохранить ответ ассистента внутри хода, вернуть id строки.
@@ -527,10 +646,15 @@ impl Assistant {
         let reply_time = now_iso();
         let msg = JsonMessageContent::new(
             Roles::Assistant,
-            ContentStruc::new(reply_time, chat_id, user_id, reply),
+            MessageContent::new(reply_time, chat_id, user_id, reply),
         );
         let res = self.db.add_turn_message(msg, turn_id).await;
-        ob_common::vdbg!(&cfg, res).map_err(ObScapeError::Db)
+        vlog!(
+            cfg,
+            "assistant insert turn={turn_id} success={}",
+            res.is_ok()
+        );
+        res.map_err(ObScapeError::Db)
     }
 
     /// Зафиксировать успешный ход: его строки становятся частью истории.
@@ -561,10 +685,7 @@ impl Assistant {
     /// cleanup не маскирует исходную, но всегда уходит в error-log (R08).
     async fn cleanup_failed_chat(&self, chat_id: i64, reason: &ObScapeError) {
         if let Err(e) = self.db.delete_chat(chat_id).await {
-            tracing::error!(
-                "failed to delete chat {chat_id} after first-turn error ({reason}): {e}; \
-                 leave it for manual cleanup"
-            );
+            tracing::error!(chat_id,reason=%reason.diagnostic(),cause=%database_cause(&e),"failed to delete chat");
         }
     }
 
@@ -594,11 +715,11 @@ impl Assistant {
                 .save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
                 .await
             {
-                tracing::error!("turn {turn_id}: failed to save assistant reply: {e}");
+                tracing::error!(turn_id,cause=%e.diagnostic(),"failed to save assistant reply");
                 return Err(e);
             }
             if let Err(e) = self.complete_turn(turn_id).await {
-                tracing::error!("turn {turn_id}: failed to complete after saving reply: {e}");
+                tracing::error!(turn_id,cause=%e.diagnostic(),"failed to complete after saving reply");
                 return Err(e);
             }
             return Ok(Reply {
@@ -619,11 +740,11 @@ impl Assistant {
                         .save_assistant_message(cfg, chat_id, user_id, turn_id, text.clone())
                         .await
                     {
-                        tracing::error!("turn {turn_id}: failed to save tool-round reply: {e}");
+                        tracing::error!(turn_id,cause=%e.diagnostic(),"failed to save tool-round reply");
                         return Err(e);
                     }
                     if let Err(e) = self.complete_turn(turn_id).await {
-                        tracing::error!("turn {turn_id}: failed to complete tool round: {e}");
+                        tracing::error!(turn_id,cause=%e.diagnostic(),"failed to complete tool round");
                         return Err(e);
                     }
                     return Ok(Reply {
@@ -655,13 +776,10 @@ impl Assistant {
         chat_id: i64,
         turn_id: i64,
     ) -> Result<Vec<JsonMessageContent>, ObScapeError> {
-        ob_common::vdbg!(
-            cfg,
-            self.db
-                .export_chat_recent(chat_id, cfg.history_limit, Some(turn_id))
-                .await
-        )
-        .map_err(ObScapeError::Db)
+        self.db
+            .export_chat_recent(chat_id, cfg.history_limit, Some(turn_id))
+            .await
+            .map_err(ObScapeError::Db)
     }
 
     /// Сохранить вызовы ассистента, выполнить их (с учётом прав) и
@@ -681,7 +799,7 @@ impl Assistant {
         }
         let calls_msg = JsonMessageContent::new(
             Roles::Assistant,
-            ContentStruc::assistant_tool_calls(
+            MessageContent::assistant_tool_calls(
                 now_iso(),
                 turn.chat_id,
                 turn.user_id,
@@ -704,7 +822,7 @@ impl Assistant {
             turn.outcomes.push(outcome);
             let result_msg = JsonMessageContent::new(
                 Roles::Tool,
-                ContentStruc::tool_result(
+                MessageContent::tool_result(
                     now_iso(),
                     turn.chat_id,
                     turn.user_id,
@@ -752,8 +870,11 @@ impl Assistant {
                 )
             }
             Err(e) => {
-                vlog!(cfg, "tool `{}` failed: {e}", invocation.name);
-                let text = truncate_chars(e.to_string());
+                let text = match e {
+                    ToolError::Internal(_) => "tool execution failed".to_owned(),
+                    _ => e.to_string(),
+                };
+                vlog!(cfg, "tool: {text}");
                 (
                     text.clone(),
                     ToolOutcome::failed(invocation.id.clone(), invocation.name.clone(), text),
@@ -817,7 +938,7 @@ fn stream_events(
         let _lock = lock; // удерживаем блокировку чата до конца потока
         let mut deltas = deltas;
         let mut full = String::new();
-        let mut failed: Option<String> = None;
+        let mut failed = None;
 
         while let Some(item) = deltas.next().await {
             match item {
@@ -826,7 +947,7 @@ fn stream_events(
                     yield StreamEvent::Delta(delta);
                 }
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    failed = Some(e);
                     break;
                 }
             }
@@ -837,25 +958,25 @@ fn stream_events(
             // двух `user` подряд, и сообщаем об ошибке. Для только что
             // созданного чата id клиенту неизвестен — удаляем и его.
             rollback_stream_failure(&db, chat_id, turn_id, new_chat, "upstream error").await;
-            yield StreamEvent::Delta(format!("\u{0}error: {err}"));
+            yield StreamEvent::Error(ObScapeError::Llm(err));
             return;
         }
 
         let time = now_iso();
         let msg = JsonMessageContent::new(
             Roles::Assistant,
-            ContentStruc::new(time, chat_id, user_id, full.clone()),
+            MessageContent::new(time, chat_id, user_id, full.clone()),
         );
         if let Err(e) = db.add_turn_message(msg, turn_id).await {
-            tracing::error!("turn {turn_id}: failed to save assistant message: {e}");
+            tracing::error!(turn_id,cause=%database_cause(&e),"failed to save assistant message");
             rollback_stream_failure(&db, chat_id, turn_id, new_chat, "assistant INSERT").await;
-            yield StreamEvent::Delta(format!("\u{0}error: db error: {e}"));
+            yield StreamEvent::Error(ObScapeError::Db(e));
             return;
         }
         if let Err(e) = db.complete_turn(turn_id).await {
-            tracing::error!("turn {turn_id}: failed to complete: {e}");
+            tracing::error!(turn_id,cause=%database_cause(&e),"failed to complete");
             rollback_stream_failure(&db, chat_id, turn_id, new_chat, "turn completion").await;
-            yield StreamEvent::Delta(format!("\u{0}error: db error: {e}"));
+            yield StreamEvent::Error(ObScapeError::Db(e));
             return;
         }
 
@@ -873,9 +994,7 @@ fn stream_events(
 /// незамеченной (R07).
 async fn rollback_turn(db: &Database, turn_id: i64, stage: &str) {
     if let Err(e) = db.delete_turn(turn_id).await {
-        tracing::error!(
-            "failed to roll back turn {turn_id} after {stage}: {e}; it stays pending until the reaper marks it failed"
-        );
+        tracing::error!(turn_id,stage,cause=%database_cause(&e),"rollback failed; reaper required");
     }
 }
 
@@ -889,9 +1008,7 @@ async fn rollback_stream_failure(
 ) {
     if new_chat {
         if let Err(e) = db.delete_chat(chat_id).await {
-            tracing::error!(
-                "failed to delete new chat {chat_id} after {stage}: {e}; leave it for manual cleanup"
-            );
+            tracing::error!(chat_id,turn_id,stage,cause=%database_cause(&e),"new chat cleanup failed");
         }
     } else {
         rollback_turn(db, turn_id, stage).await;
@@ -931,15 +1048,44 @@ mod tests {
             shared_prompt: String::new(),
             history_limit: 50,
             api_token: None,
+            user_tokens: None,
             control_socket: None,
             mcp_file: "mcp.json".into(),
             agents: HashMap::from([("primary".to_string(), agent_cfg)]),
         }
     }
 
+    #[tokio::test]
+    async fn public_boundaries_reject_invalid_input_before_io() {
+        let a = assistant(&agent(&[]));
+        let before = a.config();
+        let mut bad = (*before).clone();
+        bad.history_limit = 0;
+        let db = Database::connect_lazy(&bad.database_url).unwrap();
+        assert!(Assistant::try_new(db, bad.clone()).is_err());
+        assert!(a.replace_config(bad).is_err());
+        assert!(Arc::ptr_eq(&before, &a.config()));
+        assert!(validate_message_text(&"я".repeat(MAX_MESSAGE_CHARS)).is_ok());
+        for (id, text) in [
+            (0, "x".into()),
+            (-1, "x".into()),
+            (1, " ".into()),
+            (1, "я".repeat(MAX_MESSAGE_CHARS + 1)),
+        ] {
+            assert!(matches!(
+                a.send_message(1, id, text.clone(), vec![]).await,
+                Err(ObScapeError::BadRequest(_))
+            ));
+            assert!(matches!(
+                a.send_message_stream(1, id, text, vec![]).await,
+                Err(ObScapeError::BadRequest(_))
+            ));
+        }
+    }
+
     fn assistant(agent_cfg: &AgentConfig) -> Assistant {
         let db = Database::connect_lazy("postgres://u:p@127.0.0.1:1/db").unwrap();
-        Assistant::with_tools(db, config(agent_cfg.clone()), ToolRegistry::new())
+        Assistant::with_tools(db, config(agent_cfg.clone()), ToolRegistry::new()).unwrap()
     }
 
     #[tokio::test]
@@ -955,8 +1101,8 @@ mod tests {
             .execute_tool(&assistant.config(), &agent_cfg, &invocation)
             .await;
         assert_eq!(text, r#"{"echo":"hi"}"#);
-        assert_eq!(outcome.error, None);
-        assert_eq!(outcome.result, Some(Value::String(text)));
+        assert_eq!(outcome.error(), None);
+        assert_eq!(outcome.result(), Some(&Value::String(text)));
         assert_eq!(outcome.call_id, "call_1");
     }
 
@@ -972,18 +1118,15 @@ mod tests {
         let (_, outcome) = assistant
             .execute_tool(&assistant.config(), &agent_cfg, &invocation)
             .await;
-        assert!(outcome.error.as_deref().unwrap().contains("approval"));
-        assert_eq!(outcome.result, None);
+        assert!(outcome.error().unwrap().contains("approval"));
+        assert_eq!(outcome.result(), None);
 
         let mut denied = agent_cfg.clone();
         denied.tools.insert("echo".into(), ToolRights::Deny);
         let (_, outcome) = assistant
             .execute_tool(&assistant.config(), &denied, &invocation)
             .await;
-        assert_eq!(
-            outcome.error.as_deref(),
-            Some("tool call denied by agent policy")
-        );
+        assert_eq!(outcome.error(), Some("tool call denied by agent policy"));
     }
 
     #[tokio::test]
@@ -995,7 +1138,7 @@ mod tests {
         let (_, outcome) = assistant
             .execute_tool(&assistant.config(), &agent_cfg, &invocation)
             .await;
-        assert!(outcome.error.as_deref().unwrap().contains("not found"));
+        assert!(outcome.error().unwrap().contains("not found"));
     }
 
     fn test_database_url() -> Option<String> {
@@ -1074,7 +1217,7 @@ mod tests {
         let user = unique_id();
         let mut a = agent(&[]);
         a.api_url = "http://127.0.0.1:1/".into(); // connection refused
-        let assistant = Assistant::with_tools(db, config(a), ToolRegistry::new());
+        let assistant = Assistant::with_tools(db, config(a), ToolRegistry::new()).unwrap();
 
         let result = assistant
             .create_chat(user, "first".into(), None, vec![])
@@ -1107,7 +1250,7 @@ mod tests {
         let (api_url, server) = ok_upstream().await;
         let mut a = agent(&[]);
         a.api_url = api_url;
-        let assistant = Assistant::with_tools(db, config(a), ToolRegistry::new());
+        let assistant = Assistant::with_tools(db, config(a), ToolRegistry::new()).unwrap();
 
         let (chat_id, _) = assistant
             .create_chat(user, "first".into(), None, vec![])
@@ -1117,7 +1260,7 @@ mod tests {
         // Инъекция: вставка ответа ассистента падает, пользовательская
         // реплика уже записана как `pending`.
         sqlx::query(
-            "ALTER TABLE messages ADD CONSTRAINT test_no_assistant CHECK (role <> 'assistant')",
+            "ALTER TABLE messages ADD CONSTRAINT test_no_assistant CHECK (role <> 'assistant') NOT VALID",
         )
         .execute(&pool)
         .await
@@ -1152,7 +1295,7 @@ mod tests {
         let (api_url, server) = ok_upstream().await;
         let mut a = agent(&[]);
         a.api_url = api_url;
-        let assistant = Assistant::with_tools(db, config(a.clone()), ToolRegistry::new());
+        let assistant = Assistant::with_tools(db, config(a.clone()), ToolRegistry::new()).unwrap();
         let (chat_id, _) = assistant
             .create_chat(user, "first".into(), None, vec![])
             .await

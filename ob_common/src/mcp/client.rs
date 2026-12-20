@@ -177,7 +177,7 @@ impl McpClient {
                     Ok(_) => {}
                 }
                 if verbose {
-                    eprint!("[mcp:{stderr_server}] {}", String::from_utf8_lossy(&line));
+                    eprintln!("[mcp:{stderr_server}] stderr: {} bytes", line.len());
                 }
             }
         });

@@ -2,8 +2,8 @@ use crate::Assistant;
 use crate::config::{self, Config};
 use crate::database::Database;
 use axum::{
-    Json, Router,
-    extract::{Path, Request, State},
+    Extension, Json, Router,
+    extract::{Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -21,9 +21,171 @@ use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::{
+    Mutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt;
-use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
+use tower_http::timeout::TimeoutLayer;
+use tracing::Instrument;
+
+const ACTIVE: usize = 8;
+const WAITING: usize = 16;
+const PER_USER: usize = 4;
+
+struct Admission {
+    total: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+    users: Mutex<std::collections::HashMap<i64, Weak<Semaphore>>>,
+}
+
+struct Lease {
+    _total: OwnedSemaphorePermit,
+    _active: OwnedSemaphorePermit,
+    _user: Option<OwnedSemaphorePermit>,
+}
+
+impl Admission {
+    fn new() -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(ACTIVE + WAITING)),
+            active: Arc::new(Semaphore::new(ACTIVE)),
+            users: Mutex::default(),
+        }
+    }
+
+    async fn acquire(&self, subject: Subject) -> Result<Lease, StatusCode> {
+        let total = self
+            .total
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let user = if let Some(id) = subject.0 {
+            let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+            users.retain(|_, s| s.strong_count() > 0);
+            let slots = users.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let slots = Arc::new(Semaphore::new(PER_USER));
+                users.insert(id, Arc::downgrade(&slots));
+                slots
+            });
+            Some(
+                slots
+                    .try_acquire_owned()
+                    .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
+            )
+        } else {
+            None
+        };
+        let active = self
+            .active
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok(Lease {
+            _total: total,
+            _active: active,
+            _user: user,
+        })
+    }
+}
+
+tokio::task_local! { static REQUEST_ID: u64; }
+
+#[derive(Clone)]
+struct FormattedError;
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    code: String,
+    message: String,
+    request_id: u64,
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    db: Option<&'static str>,
+}
+
+impl ErrorBody {
+    fn new(status: StatusCode, message: impl Into<String>, request_id: u64) -> Self {
+        let message = message.into();
+        Self {
+            code: status
+                .canonical_reason()
+                .unwrap_or("Error")
+                .to_ascii_lowercase()
+                .replace(' ', "_"),
+            error: message.clone(),
+            retryable: None,
+            retry_after_secs: None,
+            message,
+            request_id,
+            status: None,
+            db: None,
+        }
+    }
+}
+
+fn error_response(
+    status: StatusCode,
+    message: impl Into<String>,
+    db: Option<&'static str>,
+) -> Response {
+    let mut body = ErrorBody::new(
+        status,
+        message,
+        REQUEST_ID.try_with(|id| *id).unwrap_or_default(),
+    );
+    body.db = db;
+    body.status = db.map(|_| "degraded");
+    (status, Extension(FormattedError), Json(body)).into_response()
+}
+
+async fn request_trace(req: Request, next: Next) -> Response {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let request_id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let span =
+        tracing::info_span!("http",request_id,turn_id=tracing::field::Empty,method=%req.method());
+    let start = std::time::Instant::now();
+    let head = req.method() == axum::http::Method::HEAD;
+    let mut response = REQUEST_ID
+        .scope(request_id, next.run(req))
+        .instrument(span.clone())
+        .await;
+    let status = response.status();
+    if (status.is_client_error() || status.is_server_error())
+        && response.extensions().get::<FormattedError>().is_none()
+    {
+        // Отказы роутера, Path и TimeoutLayer. Не отражаем входные данные.
+        let body = ErrorBody::new(
+            status,
+            status.canonical_reason().unwrap_or("Request failed"),
+            request_id,
+        );
+        *response.body_mut() = Json(body).into_response().into_body();
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+    }
+    if head {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    tracing::info!(parent: &span, status = response.status().as_u16(),
+        headers_ms = start.elapsed().as_millis() as u64, "HTTP response");
+    response
+        .headers_mut()
+        .insert("x-request-id", request_id.into());
+    response
+}
 
 /// Максимальный размер тела запроса (JSON с сообщением, без картинок).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -31,7 +193,7 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// примерно на треть длиннее исходных байтов плюс текст сообщения.
 pub const MAX_IMAGE_BODY_BYTES: usize = vision::MAX_IMAGE_BYTES / 3 * 4 + MAX_BODY_BYTES + 4096;
 /// Максимальная длина `message` в символах.
-pub const MAX_MESSAGE_CHARS: usize = 16 * 1024;
+pub use ob_lib::MAX_MESSAGE_CHARS;
 /// Сколько ждём `SELECT 1` в `/v1/health`.
 const HEALTH_DB_TIMEOUT: Duration = Duration::from_secs(2);
 /// Период keep-alive-комментариев в SSE-потоке: прокси и браузеры
@@ -48,24 +210,31 @@ const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 /// Состояние, разделяемое между всеми хэндлерами.
 #[derive(Clone)]
 pub struct AppState {
+    admission: Arc<Admission>,
     pub assistant: Arc<Assistant>,
     pub db: Database,
 }
 
 impl AppState {
-    pub fn new(db: Database, cfg: Config) -> Self {
-        AppState {
+    pub fn new(db: Database, cfg: Config) -> Result<Self, crate::ObScapeError> {
+        Ok(AppState {
+            admission: Arc::new(Admission::new()),
             db: db.clone(),
-            assistant: Arc::new(Assistant::new(db, cfg)),
-        }
+            assistant: Arc::new(Assistant::try_new(db, cfg)?),
+        })
     }
 
     /// Как [`AppState::new`], но с реестром инструментов из `mcp.json`.
-    pub fn with_tools(db: Database, cfg: Config, tools: ToolRegistry) -> Self {
-        AppState {
+    pub fn with_tools(
+        db: Database,
+        cfg: Config,
+        tools: ToolRegistry,
+    ) -> Result<Self, crate::ObScapeError> {
+        Ok(AppState {
+            admission: Arc::new(Admission::new()),
             db: db.clone(),
-            assistant: Arc::new(Assistant::with_tools(db, cfg, tools)),
-        }
+            assistant: Arc::new(Assistant::with_tools(db, cfg, tools)?),
+        })
     }
 }
 
@@ -75,30 +244,40 @@ pub fn router(state: AppState) -> Router {
     // Лимит тела зависит от того, есть ли картинка, поэтому он внутри
     // хэндлеров, а не `RequestBodyLimitLayer` на всём роутере.
     let chat = Router::new()
+        .route("/v1/chats", get(list_chats))
+        .route("/v1/chats/{chat_id}", get(export_chat).delete(delete_chat))
         .route("/v1/chat/new", post(create_chat))
         .route("/v1/chat/message", post(post_message))
         .route("/v1/media/{message_id}", get(media))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
+        .route("/v1/live", get(|| async { StatusCode::OK }))
         .route("/v1/health", get(health))
         .merge(chat)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             config::request_timeout(&state.assistant.config()),
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(request_trace))
         .with_state(state)
 }
 
-/// Проверка `Authorization: Bearer <token>`. Сравнение за постоянное
-/// время, чтобы по таймингу нельзя было подбирать токен побайтно.
-/// Токен берётся из актуального конфига, поэтому команда `set` сокета
-/// может включить/сменить его без рестарта.
-async fn require_token(State(state): State<AppState>, req: Request, next: Next) -> Response {
+/// None означает доверенный backend или локальный режим.
+#[derive(Clone, Copy)]
+struct Subject(Option<i64>);
+
+impl Subject {
+    fn authorize(self, claimed: i64) -> Result<i64, AppError> {
+        match self.0 {
+            Some(id) if id != claimed => Err(AppError::Forbidden),
+            Some(id) => Ok(id),
+            None => Ok(claimed),
+        }
+    }
+}
+
+async fn require_token(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let cfg = state.assistant.config();
-    let Some(expected) = cfg.api_token.as_deref() else {
-        return next.run(req).await;
-    };
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -107,15 +286,52 @@ async fn require_token(State(state): State<AppState>, req: Request, next: Next) 
         .filter(|(v, _)| v.eq_ignore_ascii_case("bearer"))
         .map(|(_, token)| token.trim())
         .filter(|v| !v.is_empty());
-    match presented {
-        Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => next.run(req).await,
-        _ => (
+    let subject = match (&cfg.user_tokens, cfg.api_token.as_deref(), presented) {
+        (Some(users), None, Some(token)) => users
+            .iter()
+            .find(|user| constant_time_eq(token.as_bytes(), user.token.as_bytes()))
+            .map(|user| Subject(Some(user.user_id))),
+        (None, Some(expected), Some(token))
+            if constant_time_eq(token.as_bytes(), expected.as_bytes()) =>
+        {
+            Some(Subject(None))
+        }
+        (None, None, _) => Some(Subject(None)),
+        _ => None,
+    };
+    let Some(subject) = subject else {
+        let mut response = error_response(
             StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            Json(serde_json::json!({ "error": "missing or invalid bearer token" })),
-        )
-            .into_response(),
+            "missing or invalid bearer token",
+            None,
+        );
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+        return response;
+    };
+    if req.method() == axum::http::Method::POST {
+        let start = std::time::Instant::now();
+        let lease = match state.admission.acquire(subject).await {
+            Ok(lease) => lease,
+            Err(status) => {
+                return error_response(status, "generation capacity exceeded", None);
+            }
+        };
+        let active = ACTIVE - state.admission.active.available_permits();
+        let queued =
+            (ACTIVE + WAITING - state.admission.total.available_permits()).saturating_sub(active);
+        tracing::info!(
+            active,
+            queued,
+            queue_ms = start.elapsed().as_millis() as u64,
+            "chat admitted"
+        );
+        req.extensions_mut().insert(Arc::new(lease));
     }
+    req.extensions_mut().insert(subject);
+    next.run(req).await
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -123,19 +339,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Общая валидация текста сообщения для обоих хэндлеров.
-fn validate_message(message: &str) -> Result<(), AppError> {
-    if message.trim().is_empty() {
-        return Err(AppError::BadRequest("message is empty".into()));
-    }
-    if message.chars().count() > MAX_MESSAGE_CHARS {
-        return Err(AppError::BadRequest(format!(
-            "message is too long (max {MAX_MESSAGE_CHARS} chars)"
-        )));
-    }
-    Ok(())
 }
 
 // ---- DTO ----------------------------------------------------------------
@@ -215,7 +418,7 @@ enum StreamOut {
         done: bool,
     },
     /// Ошибка на середине потока (или обрыв апстрима).
-    Error { error: String },
+    Error(ErrorBody),
 }
 
 /// Событие SSE: `data: {...}\n\n`. Ошибки сериализации невозможны
@@ -251,6 +454,8 @@ async fn read_limited_body(req: Request, limit: usize) -> Result<bytes::Bytes, A
 /// Тип ошибки для хэндлеров. `IntoResponse` маппит варианты в HTTP-статусы.
 #[derive(Debug)]
 pub enum AppError {
+    UnsupportedMediaType,
+    Forbidden,
     BadRequest(String),
     /// Тело запроса больше разрешённого (413).
     TooLarge(String),
@@ -265,12 +470,23 @@ impl AppError {
     /// HTTP-статус для варианта ошибки; текст берётся из `Display`.
     fn status(&self) -> StatusCode {
         match self {
+            AppError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            AppError::Forbidden => StatusCode::FORBIDDEN,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Core(e) => match e {
                 crate::ObScapeError::BadRequest(_) => StatusCode::BAD_REQUEST,
+                crate::ObScapeError::ChatAgentUnavailable => StatusCode::CONFLICT,
+                crate::ObScapeError::Llm(ob_common::agent::AgentError::ContextTooLarge) => {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                }
+                crate::ObScapeError::Llm(ob_common::agent::AgentError::Http(e))
+                    if e.is_timeout() =>
+                {
+                    StatusCode::GATEWAY_TIMEOUT
+                }
                 crate::ObScapeError::Llm(_) => StatusCode::BAD_GATEWAY,
                 crate::ObScapeError::Db(_) | crate::ObScapeError::Internal(_) => {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -283,6 +499,8 @@ impl AppError {
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AppError::UnsupportedMediaType => f.write_str("expected application/json"),
+            AppError::Forbidden => f.write_str("user_id does not match bearer token"),
             AppError::BadRequest(m)
             | AppError::TooLarge(m)
             | AppError::NotFound(m)
@@ -369,12 +587,18 @@ async fn idempotency_check(
 
 /// Сохранить успешный ответ. Ошибка записи не отменяет уже выполненную и
 /// оплаченную операцию: повтор всё равно получит `409` по занятому ключу.
-async fn idempotency_complete(db: &Database, user_id: i64, key: &str, response_json: &str) {
-    if let Err(e) = db.idempotency_complete(user_id, key, response_json).await {
-        tracing::error!(
-            "failed to store response for idempotency key `{key}` of user {user_id}: {e}; \
-             retries with this key will be rejected until manual cleanup"
-        );
+async fn idempotency_complete(
+    db: &Database,
+    user_id: i64,
+    chat_id: i64,
+    key: &str,
+    response_json: &str,
+) {
+    if let Err(e) = db
+        .cache_chat_response(user_id, chat_id, key, response_json)
+        .await
+    {
+        tracing::error!(user_id,cause=%ob_lib::database_cause(&e),"failed to store response for idempotency key");
     }
 }
 
@@ -382,10 +606,7 @@ async fn idempotency_complete(db: &Database, user_id: i64, key: &str, response_j
 /// допустим и не создаёт дублей (успешные ответы не удаляются).
 async fn idempotency_abort(db: &Database, user_id: i64, key: &str) {
     if let Err(e) = db.idempotency_release(user_id, key).await {
-        tracing::error!(
-            "failed to release idempotency key `{key}` of user {user_id}: {e}; \
-             retry with this key will be rejected until manual cleanup"
-        );
+        tracing::error!(user_id,cause=%ob_lib::database_cause(&e),"failed to release idempotency key");
     }
 }
 
@@ -424,11 +645,9 @@ where
                 // роняем уже выполненный запрос из-за ошибки сериализации.
                 match serde_json::to_string(&out) {
                     Ok(json) => {
-                        idempotency_complete(&state.db, user_id, &key, &json).await;
+                        idempotency_complete(&state.db, user_id, out.chat_id, &key, &json).await;
                     }
-                    Err(e) => tracing::error!(
-                        "failed to serialize response for idempotency key `{key}`: {e}"
-                    ),
+                    Err(e) => tracing::error!("failed to serialize idempotent response: {e}"),
                 }
                 Ok(Json(out).into_response())
             }
@@ -440,14 +659,168 @@ where
     }
 }
 
+impl AppError {
+    fn public_message(&self) -> String {
+        let status = self.status();
+        if let Self::Core(e) = self
+            && status.is_server_error()
+        {
+            tracing::error!(status=status.as_u16(),cause=%e.diagnostic(),"chat request failed");
+            return if status == StatusCode::GATEWAY_TIMEOUT {
+                "upstream request timed out"
+            } else if status == StatusCode::BAD_GATEWAY {
+                "upstream request failed"
+            } else {
+                "internal server error"
+            }
+            .into();
+        }
+        if matches!(self, Self::Core(crate::ObScapeError::ChatAgentUnavailable)) {
+            tracing::warn!(status = 409, "chat agent unavailable");
+        }
+        self.to_string()
+    }
+}
+
+impl AppError {
+    fn body(&self, id: u64) -> ErrorBody {
+        use ob_common::agent::{AgentError, ProviderFailure};
+        let mut dto = ErrorBody::new(self.status(), self.public_message(), id);
+        if let Self::Core(crate::ObScapeError::Llm(e)) = self {
+            dto.retryable = Some(false);
+            if let AgentError::Upstream {
+                status,
+                body,
+                retry_after_secs,
+            } = e
+            {
+                let kind = ProviderFailure::classify(*status, body);
+                dto.code = match kind {
+                    ProviderFailure::RateLimited => "provider_rate_limited",
+                    ProviderFailure::Credentials => "provider_credentials",
+                    ProviderFailure::Context => "provider_context_limit",
+                    ProviderFailure::Temporary => "provider_temporary",
+                    ProviderFailure::Rejected => "provider_rejected",
+                }
+                .into();
+                if kind == ProviderFailure::RateLimited {
+                    dto.retryable = Some(true);
+                    dto.retry_after_secs = *retry_after_secs;
+                }
+            }
+        }
+        dto
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        let body = Json(serde_json::json!({ "error": self.to_string() }));
-        (self.status(), body).into_response()
+        let body = self.body(REQUEST_ID.try_with(|id| *id).unwrap_or_default());
+        let retry = body.retry_after_secs;
+        let mut response = (self.status(), Extension(FormattedError), Json(body)).into_response();
+        if let Some(seconds) = retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 
 // ---- Хэндлеры -----------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    user_id: i64,
+    #[serde(default)]
+    after: i64,
+    limit: Option<u32>,
+}
+
+impl PageQuery {
+    fn validate(&self, subject: Subject) -> Result<u32, AppError> {
+        subject.authorize(self.user_id)?;
+        let limit = self.limit.unwrap_or(20);
+        if self.after < 0 || !(1..=50).contains(&limit) {
+            return Err(AppError::BadRequest(
+                "expected after >= 0 and limit between 1 and 50".into(),
+            ));
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Serialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next_after: Option<i64>,
+}
+
+fn page<T>(mut items: Vec<T>, limit: u32, id: impl Fn(&T) -> i64) -> Json<Page<T>> {
+    let more = items.len() > limit as usize;
+    items.truncate(limit as usize);
+    let next_after = items.last().filter(|_| more).map(id);
+    Json(Page { items, next_after })
+}
+
+async fn list_chats(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Query(q): Query<PageQuery>,
+) -> Result<Json<Page<ob_common::database::ChatSummary>>, AppError> {
+    let limit = q.validate(subject)?;
+    let items = state
+        .db
+        .list_chats(q.user_id, q.after, limit + 1)
+        .await
+        .map_err(crate::ObScapeError::Db)?;
+    Ok(page(items, limit, |c| c.chat_id))
+}
+
+async fn export_chat(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Path(chat): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> Result<Json<Page<ob_common::database::TranscriptEntry>>, AppError> {
+    let limit = q.validate(subject)?;
+    ob_lib::validate_chat_id(chat)?;
+    if state
+        .db
+        .chat_agent_for_user(chat, q.user_id)
+        .await
+        .map_err(crate::ObScapeError::Db)?
+        .is_none()
+    {
+        return Err(AppError::NotFound("chat not found".into()));
+    }
+    let items = state
+        .db
+        .transcript(q.user_id, chat, q.after, limit + 1)
+        .await
+        .map_err(crate::ObScapeError::Db)?;
+    Ok(page(items, limit, |m| m.id))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerQuery {
+    user_id: i64,
+}
+
+async fn delete_chat(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Path(chat): Path<i64>,
+    Query(q): Query<OwnerQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = subject.authorize(q.user_id)?;
+    if !state.assistant.delete_chat(user, chat).await? {
+        return Err(AppError::NotFound("chat not found".into()));
+    }
+    Ok(Json(serde_json::json!({"deleted":true})))
+}
 
 /// `GET /v1/health` — 200, если БД отвечает на `SELECT 1`, иначе 503.
 /// Текст ошибки БД наружу не отдаём.
@@ -456,19 +829,22 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         Ok(Ok(())) => (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ok", "db": "ok" })),
-        ),
+        )
+            .into_response(),
         Ok(Err(e)) => {
-            tracing::error!("health: database check failed: {e}");
-            (
+            tracing::error!(cause=%ob_lib::database_cause(&e),"health check failed");
+            error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "status": "degraded", "db": "unavailable" })),
+                "database health check failed",
+                Some("timeout"),
             )
         }
         Err(_) => {
             tracing::error!("health: database check timed out");
-            (
+            error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "status": "degraded", "db": "timeout" })),
+                "database health check failed",
+                Some("unavailable"),
             )
         }
     }
@@ -477,12 +853,17 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 /// `POST /v1/chat/new` — создать новый чат с первым сообщением пользователя.
 ///
 /// `?stream=true` (или `"stream": true` в теле) → ответ уходит SSE-потоком.
-async fn create_chat(State(state): State<AppState>, req: Request) -> Result<Response, AppError> {
+async fn create_chat(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Extension(lease): Extension<Arc<Lease>>,
+    req: Request,
+) -> Result<Response, AppError> {
     let wants_stream = is_stream_request(&req);
     let key = idempotency_key(&req)?;
     let (req, raw): (NewChatIn, _) = read_json_with_body(req).await?;
-    validate_message(&req.message)?;
-    let user_id = req.user_id;
+    let user_id = subject.authorize(req.user_id)?;
+    ob_lib::validate_message_text(&req.message)?;
     let media: Vec<MediaInput> = parse_image(req.image.clone(), req.save_media)?
         .into_iter()
         .collect();
@@ -496,6 +877,7 @@ async fn create_chat(State(state): State<AppState>, req: Request) -> Result<Resp
             ));
         }
         return Ok(stream_response(
+            lease,
             state
                 .assistant
                 .create_chat_stream(user_id, req.message, req.agent, media.into_iter().collect())
@@ -520,15 +902,18 @@ async fn create_chat(State(state): State<AppState>, req: Request) -> Result<Resp
 }
 
 /// `POST /v1/chat/message` — добавить сообщение в существующий чат.
-async fn post_message(State(state): State<AppState>, req: Request) -> Result<Response, AppError> {
+async fn post_message(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Extension(lease): Extension<Arc<Lease>>,
+    req: Request,
+) -> Result<Response, AppError> {
     let wants_stream = is_stream_request(&req);
     let key = idempotency_key(&req)?;
     let (req, raw): (MessageIn, _) = read_json_with_body(req).await?;
-    validate_message(&req.message)?;
-    if req.chat_id <= 0 {
-        return Err(AppError::BadRequest("chat_id must be positive".into()));
-    }
-    let user_id = req.user_id;
+    let user_id = subject.authorize(req.user_id)?;
+    ob_lib::validate_message_text(&req.message)?;
+    ob_lib::validate_chat_id(req.chat_id)?;
     let chat_id = req.chat_id;
     let media: Vec<MediaInput> = parse_image(req.image.clone(), req.save_media)?
         .into_iter()
@@ -541,6 +926,7 @@ async fn post_message(State(state): State<AppState>, req: Request) -> Result<Res
             ));
         }
         return Ok(stream_response(
+            lease,
             state
                 .assistant
                 .send_message_stream(user_id, chat_id, req.message, media.into_iter().collect())
@@ -565,12 +951,13 @@ async fn post_message(State(state): State<AppState>, req: Request) -> Result<Res
 /// Так работают и «постоянные», и «временные» чаты.
 async fn media(
     State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
     Path(message_id): Path<i64>,
 ) -> Result<Response, AppError> {
     // 1. Картинка, сохранённая вместе с сообщением.
     if let Some(stored) = state
         .db
-        .media_by_id(message_id)
+        .media_for_user(message_id, subject.0)
         .await
         .map_err(crate::ObScapeError::Db)?
         && let Ok(bytes) = stored.decode()
@@ -578,6 +965,12 @@ async fn media(
         return Ok(media_response(stored.mime, bytes));
     }
 
+    // У временного кэша нет информации о владельце.
+    if subject.0.is_some() {
+        return Err(AppError::NotFound(format!(
+            "no media for message {message_id}"
+        )));
+    }
     // 2. Временный кэш.
     let id = message_id.to_string();
     let bytes = state
@@ -616,10 +1009,28 @@ fn media_response(mime: String, bytes: Vec<u8>) -> Response {
 async fn read_json_with_body<T: serde::de::DeserializeOwned>(
     req: Request,
 ) -> Result<(T, bytes::Bytes), AppError> {
+    if !req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| {
+            let mime = v.trim().to_ascii_lowercase();
+            mime == "application/json"
+                || (mime.starts_with("application/") && mime.ends_with("+json"))
+        })
+    {
+        return Err(AppError::UnsupportedMediaType);
+    }
     let limit = request_body_limit(&req);
     let bytes = read_limited_body(req, limit).await?;
-    let value = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
+    let value = serde_json::from_slice(&bytes).map_err(|e| {
+        AppError::BadRequest(format!(
+            "invalid JSON body at line {}, column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
     Ok((value, bytes))
 }
 
@@ -660,15 +1071,17 @@ fn is_stream_request(req: &Request) -> bool {
 /// Поток `Assistant` — единый: дельты текста, затем `Done` с id и полным
 /// текстом (и уже записанным сообщением), либо ошибка. Здесь он просто
 /// превращается в события `data: {...}`.
-fn stream_response(mut events: ob_lib::ChatStream) -> Response {
+fn stream_response(lease: Arc<Lease>, mut events: ob_lib::ChatStream) -> Response {
+    let span = tracing::Span::current();
+    let request_id = REQUEST_ID.try_with(|id| *id).unwrap_or_default();
     let stream = async_stream::stream! {
-        while let Some(event) = events.next().await {
+        let _lease=lease;
+        while let Some(event) = events.next().instrument(span.clone()).await {
             let payload = match event {
-                ob_lib::StreamEvent::Delta(delta) => match delta.strip_prefix('\u{0}') {
-                    // Служебный маркер ошибки: текст потока и запись в БД
-                    // не состоялись, клиенту уходит явная ошибка.
-                    Some(rest) => StreamOut::Error { error: rest.to_string() },
-                    None => StreamOut::Delta { delta },
+                ob_lib::StreamEvent::Delta(delta) => StreamOut::Delta{delta},
+                ob_lib::StreamEvent::Error(e)=>{
+                    let err=AppError::Core(e);
+                    StreamOut::Error(span.in_scope(||err.body(request_id)))
                 },
                 ob_lib::StreamEvent::Done(out) => StreamOut::Done {
                     chat_id: out.chat_id,
@@ -694,7 +1107,7 @@ mod tests {
     use base64::Engine as _;
     use http_body_util::BodyExt;
     use ob_common::config::AgentConfig;
-    use ob_common::database::{ContentStruc, JsonMessageContent, Roles};
+    use ob_common::database::{JsonMessageContent, MessageContent, Roles};
     use ob_common::time::now_iso;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -727,6 +1140,7 @@ mod tests {
             shared_prompt: "s".into(),
             history_limit: 50,
             api_token: None,
+            user_tokens: None,
             control_socket: None,
             mcp_file: "mcp.json".into(),
             agents,
@@ -739,7 +1153,62 @@ mod tests {
 
     fn app_with(cfg: Config) -> Router {
         let db = Database::connect_lazy(&cfg.database_url).expect("lazy pool");
-        router(AppState::new(db, cfg))
+        router(AppState::new(db, cfg).unwrap())
+    }
+
+    #[tokio::test]
+    async fn timeout_has_json_body() {
+        let app = Router::new()
+            .route("/", get(|| async { std::future::pending::<()>().await }))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_millis(5),
+            ))
+            .layer(middleware::from_fn(request_trace));
+        let (status, json) = call(app, Request::get("/").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(json["code"], "request_timeout");
+        assert!(json["request_id"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn error_envelope_matches_header() {
+        let app = app("http://127.0.0.1:1");
+        for (request, status) in [
+            (Request::get("/missing").body(Body::empty()).unwrap(), 404),
+            (
+                Request::get("/v1/chat/new").body(Body::empty()).unwrap(),
+                405,
+            ),
+            (
+                Request::get("/v1/media/not-an-id")
+                    .body(Body::empty())
+                    .unwrap(),
+                400,
+            ),
+            (
+                Request::post("/v1/chat/new").body(Body::empty()).unwrap(),
+                415,
+            ),
+            (post_json("/v1/chat/new", "{".into()), 400),
+            (
+                post_json("/v1/chat/new", " ".repeat(MAX_BODY_BYTES + 1)),
+                413,
+            ),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let id: u64 = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["request_id"], id);
+            assert_eq!(json["message"], json["error"]);
+            assert!(json["code"].is_string());
+        }
     }
 
     async fn call(app: Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -783,6 +1252,308 @@ mod tests {
         let (status, json) = call(app("http://127.0.0.1:1/"), req).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json["status"], "degraded");
+    }
+
+    #[tokio::test]
+    async fn capacity_is_bounded_and_sse_holds_lease_until_drop() {
+        let limits = Admission::new();
+        let mut leases = Vec::new();
+        for _ in 0..PER_USER {
+            leases.push(limits.acquire(Subject(Some(5))).await.unwrap());
+        }
+        assert!(matches!(
+            limits.acquire(Subject(Some(5))).await,
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        for _ in PER_USER..ACTIVE {
+            leases.push(limits.acquire(Subject(None)).await.unwrap());
+        }
+        let response = stream_response(
+            Arc::new(leases.pop().unwrap()),
+            Box::pin(tokio_stream::pending()),
+        );
+        assert_eq!(limits.active.available_permits(), 0);
+        let mut pending = Vec::new();
+        for _ in 0..WAITING {
+            let mut future = Box::pin(limits.acquire(Subject(None)));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), &mut future)
+                    .await
+                    .is_err()
+            );
+            pending.push(future);
+        }
+        assert!(matches!(
+            limits.acquire(Subject(None)).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        drop(response);
+        assert!(pending.remove(0).await.is_ok());
+        drop(pending);
+        drop(leases);
+        assert_eq!(limits.active.available_permits(), ACTIVE);
+        assert_eq!(limits.total.available_permits(), ACTIVE + WAITING);
+    }
+
+    #[tokio::test]
+    async fn live_and_nul_validation_do_not_need_database() {
+        let router = app("http://127.0.0.1:1");
+        let response = router
+            .clone()
+            .oneshot(Request::get("/v1/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("x-request-id"));
+        for path in ["/v1/chat/new", "/v1/chat/message"] {
+            let (status, json) = call(
+                router.clone(),
+                post_json(
+                    path,
+                    serde_json::json!({"chat_id":1,"user_id":1,"message":"a\0b"}).to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(json["error"], "message contains NUL");
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_chat_agent_returns_conflict() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let db = Database::open_db(&url).await.unwrap();
+        let chat = db
+            .create_chat(1, "removed", &now_iso(), "system")
+            .await
+            .unwrap();
+        let router = router(AppState::new(db, test_config("http://127.0.0.1:1")).unwrap());
+        let body = serde_json::json!({"chat_id":chat,"user_id":1,"message":"test"}).to_string();
+        let (status, json) = call(router, post_json("/v1/chat/message", body)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json["error"], "chat agent is no longer available");
+    }
+
+    #[tokio::test]
+    async fn protects_errors_in_json_and_streams() {
+        let error = crate::ObScapeError::Internal("private database details".into());
+        let response = AppError::Core(error).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
+            "internal server error"
+        );
+        let lease = Admission::new().acquire(Subject(None)).await.unwrap();
+        let err = crate::ObScapeError::Llm(ob_common::agent::AgentError::Upstream {
+            retry_after_secs: None,
+            status: 500,
+            body: "private".into(),
+        });
+        assert_eq!(err.diagnostic(), "upstream HTTP 500");
+        let response = REQUEST_ID.sync_scope(17, || {
+            stream_response(
+                Arc::new(lease),
+                Box::pin(tokio_stream::iter([ob_lib::StreamEvent::Error(err)])),
+            )
+        });
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("\"request_id\":17"));
+        assert!(text.contains("upstream request failed") && !text.contains("private"));
+    }
+
+    fn personal_config() -> Config {
+        let mut cfg = test_config("http://127.0.0.1:1/");
+        cfg.user_tokens = Some(vec![
+            config::UserToken {
+                user_id: 1,
+                token: "first".into(),
+            },
+            config::UserToken {
+                user_id: 2,
+                token: "second".into(),
+            },
+        ]);
+        cfg
+    }
+
+    #[tokio::test]
+    async fn personal_token_checks_subject_before_replay_or_streaming() {
+        let app = app_with(personal_config());
+        for path in ["/v1/chat/new", "/v1/chat/message"] {
+            for (token, status) in [
+                ("wrong", StatusCode::UNAUTHORIZED),
+                ("second", StatusCode::FORBIDDEN),
+                ("first", StatusCode::BAD_REQUEST),
+            ] {
+                for stream in [true, false] {
+                    let mut req = Request::post(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+                    if !stream {
+                        req = req.header(IDEMPOTENCY_HEADER, "retry");
+                    }
+                    let body =
+                        serde_json::json!({"user_id":1,"chat_id":3,"message":" ","stream":stream});
+                    let (actual, _) =
+                        call(app.clone(), req.body(Body::from(body.to_string())).unwrap()).await;
+                    assert_eq!(actual, status);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_lifecycle_respects_owner_and_cursor() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let db = Database::open_db(&url).await.unwrap();
+        let chat = db
+            .create_chat(1, "removed", "2026", "private")
+            .await
+            .unwrap();
+        for msg in ["a", "b"] {
+            db.add_message(JsonMessageContent::new(
+                Roles::User,
+                MessageContent::new("2026".into(), chat, 1, msg.into()),
+            ))
+            .await
+            .unwrap();
+        }
+        let app = router(AppState::new(db.clone(), personal_config()).unwrap());
+        let req = |method: &str, url: String, token: &str| {
+            Request::builder()
+                .method(method)
+                .uri(url)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let path = format!("/v1/chats/{chat}?user_id=1");
+        for method in ["GET", "DELETE"] {
+            assert_eq!(
+                call(app.clone(), req(method, path.clone(), "second"))
+                    .await
+                    .0,
+                403
+            );
+            assert_eq!(
+                call(
+                    app.clone(),
+                    req(method, format!("/v1/chats/{chat}?user_id=2"), "second")
+                )
+                .await
+                .0,
+                404
+            );
+        }
+        let (_, list) = call(
+            app.clone(),
+            req(
+                "GET",
+                format!("/v1/chats?user_id=1&after={}", chat - 1),
+                "first",
+            ),
+        )
+        .await;
+        assert_eq!(list["items"][0]["chat_id"], chat);
+        let (_, first) = call(app.clone(), req("GET", format!("{path}&limit=1"), "first")).await;
+        assert_eq!(first["items"][0]["message"], "a");
+        let (_, last) = call(
+            app.clone(),
+            req(
+                "GET",
+                format!("{path}&after={}", first["next_after"]),
+                "first",
+            ),
+        )
+        .await;
+        assert_eq!(last["items"][0]["message"], "b");
+        assert!(last["next_after"].is_null());
+        let key = format!("chat-{chat}");
+        let json = serde_json::json!({"chat_id":chat,"message":"private"}).to_string();
+        db.idempotency_begin(1, &key, "chat/new", "hash")
+            .await
+            .unwrap();
+        db.cache_chat_response(1, chat, &key, &json).await.unwrap();
+        assert_eq!(
+            call(app.clone(), req("DELETE", path.clone(), "first"))
+                .await
+                .0,
+            200
+        );
+        db.cache_chat_response(1, chat, &key, &json).await.unwrap();
+        assert!(
+            db.idempotency_get(1, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .response
+                .is_none()
+        );
+        assert_eq!(call(app, req("GET", path, "first")).await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn provider_retry_advice_is_conservative() {
+        for (status, code, retry) in [
+            (429, "provider_rate_limited", true),
+            (401, "provider_credentials", false),
+            (503, "provider_temporary", false),
+            (413, "provider_context_limit", false),
+            (400, "provider_rejected", false),
+        ] {
+            let err = AppError::Core(crate::ObScapeError::Llm(
+                ob_common::agent::AgentError::Upstream {
+                    status,
+                    body: "private".into(),
+                    retry_after_secs: Some(12),
+                },
+            ));
+            let response = err.into_response();
+            assert_eq!(response.headers().contains_key(header::RETRY_AFTER), retry);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let dto: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(dto["code"], code);
+            assert_eq!(dto["retryable"], retry);
+            assert!(!dto.to_string().contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_media_requires_chat_owner() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let db = Database::open_db(&url).await.unwrap();
+        let chat = db
+            .create_chat(1, "primary", &now_iso(), "system")
+            .await
+            .unwrap();
+        let media = vision::StoredMedia {
+            id: "test".into(),
+            mime: "image/png".into(),
+            data: "YWJj".into(),
+        };
+        let content =
+            MessageContent::new(now_iso(), chat, 1, "photo".into()).with_media(vec![media]);
+        let id = db
+            .add_message(JsonMessageContent::new(Roles::User, content))
+            .await
+            .unwrap();
+        let app = router(AppState::new(db, personal_config()).unwrap());
+        for (token, status) in [("second", StatusCode::NOT_FOUND), ("first", StatusCode::OK)] {
+            let req = Request::get(format!("/v1/media/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), status);
+        }
     }
 
     #[tokio::test]
@@ -839,7 +1610,7 @@ mod tests {
         // может включить аутентификацию без рестарта.
         let cfg = test_config("http://127.0.0.1:1/");
         let db = Database::connect_lazy(&cfg.database_url).expect("lazy pool");
-        let state = AppState::new(db, cfg);
+        let state = AppState::new(db, cfg).unwrap();
         let app = router(state.clone());
         let body = r#"{"user_id":1,"message":"hi"}"#;
 
@@ -966,7 +1737,7 @@ mod tests {
 
         let cfg = test_config(&format!("http://{addr}/v1/"));
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let app = router(AppState::new(db, cfg));
+        let app = router(AppState::new(db, cfg).unwrap());
         let user = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1044,7 +1815,7 @@ mod tests {
 
         let cfg = test_config(&format!("http://{addr}/v1/"));
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let app = router(AppState::new(db, cfg));
+        let app = router(AppState::new(db, cfg).unwrap());
         let user = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1065,6 +1836,62 @@ mod tests {
         let (status, json) = call(app, with_key(post_json("/v1/chat/new", body), &key)).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["message"], "pong");
+    }
+
+    #[tokio::test]
+    async fn bounded_transport_handles_ollama_and_rejects_bad_streams() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let mock = Router::new().route(
+            "/api/chat",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let last = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                match last {
+                    "oversize" => Body::from_stream(tokio_stream::iter(
+                        (0..33).map(|_| Ok::<_, Infallible>(vec![b'x'; 65536])),
+                    )),
+                    "nul" => {
+                        Body::from("{\"message\":{\"content\":\"private-fragment\\u0000data\"},\"done\":true}\n")
+                    }
+                    "cut" => Body::from("{\"message\":{\"content\":\"part\"},\"done\":false}\n"),
+                    _ => Body::from("{\"message\":{\"content\":\"привет\"},\"done\":true}\n"),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mut cfg = test_config(&format!("http://{addr}"));
+        cfg.agents.get_mut("primary").unwrap().backend = config::Backend::Ollama;
+        let db = Database::open_db(&url).await.unwrap();
+        let app = router(AppState::new(db, cfg).unwrap());
+        for (msg, stream, expected) in [
+            ("ok", false, "привет"),
+            ("ok", true, "привет"),
+            ("oversize", false, "upstream request failed"),
+            ("oversize", true, "upstream request failed"),
+            ("nul", true, "upstream request failed"),
+            ("cut", true, "upstream request failed"),
+        ] {
+            let req = post_json(
+                "/v1/chat/new",
+                serde_json::json!({"user_id":9,"message":msg,"stream":stream}).to_string(),
+            );
+            let response = app.clone().oneshot(req).await.unwrap();
+            let status = if stream || msg == "ok" {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            assert_eq!(response.status(), status, "{msg}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains(expected), "{msg}: {text}");
+            assert!(!text.contains("private-fragment"));
+        }
     }
 
     #[tokio::test]
@@ -1110,7 +1937,7 @@ mod tests {
 
         let cfg = test_config(&format!("http://{addr}/v1/"));
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let app = router(AppState::new(db, cfg));
+        let app = router(AppState::new(db, cfg).unwrap());
 
         // Новый чат без `agent` → main-агент.
         let body = r#"{"user_id":42,"message":"ping"}"#;
@@ -1151,7 +1978,7 @@ mod tests {
             json["error"]
                 .as_str()
                 .unwrap()
-                .contains("upstream returned 500")
+                .contains("upstream request failed")
         );
 
         let body = format!(r#"{{"user_id":42,"chat_id":{chat_id},"message":"third"}}"#);
@@ -1224,10 +2051,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let app = router(AppState::new(
-            db,
-            test_config(&format!("http://{addr}/v1/")),
-        ));
+        let app = router(AppState::new(db, test_config(&format!("http://{addr}/v1/"))).unwrap());
 
         let (status, json) = call(
             app.clone(),
@@ -1336,10 +2160,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let app = router(AppState::new(
-            db,
-            test_config(&format!("http://{addr}/v1/")),
-        ));
+        let app = router(AppState::new(db, test_config(&format!("http://{addr}/v1/"))).unwrap());
 
         let (status, json) = call(
             app.clone(),
@@ -1395,7 +2216,7 @@ mod tests {
 
         let msg = JsonMessageContent::new(
             Roles::User,
-            ContentStruc::new(now_iso(), chat_id, 99, "orphan".into()),
+            MessageContent::new(now_iso(), chat_id, 99, "orphan".into()),
         );
         let orphan_id = db.begin_turn(msg).await.unwrap();
 
@@ -1478,13 +2299,14 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
         let mut cfg = test_config(&format!("http://{addr}/v1/"));
+        cfg.history_limit = 1; // Активный ход с вызовом и ответом сохраняется целиком.
         cfg.agents
             .get_mut("primary")
             .unwrap()
             .tools
             .insert("echo".into(), ob_common::config::ToolRights::Approve);
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let state = AppState::with_tools(db, cfg, ToolRegistry::new());
+        let state = AppState::with_tools(db, cfg, ToolRegistry::new()).unwrap();
         let app = router(state);
 
         let (status, json) = call(
@@ -1584,15 +2406,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_agent_is_bad_gateway_before_touching_db() {
-        let body = r#"{"user_id":1,"message":"hi","agent":"nope"}"#;
-        let (status, json) = call(
-            app("http://127.0.0.1:1/"),
-            post_json("/v1/chat/new", body.into()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert!(json["error"].as_str().unwrap().contains("nope"));
+    async fn unavailable_new_agent_is_bad_request_before_touching_db() {
+        let mut cfg = test_config("http://127.0.0.1:1/");
+        cfg.agents
+            .insert("secondary".into(), cfg.agents["primary"].clone());
+        cfg.agents.get_mut("primary").unwrap().enabled = false;
+        for agent in ["nope", "primary"] {
+            let body = serde_json::json!({"user_id":1,"message":"hi","agent":agent});
+            let (status, json) = call(
+                app_with(cfg.clone()),
+                post_json("/v1/chat/new", body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(json["error"], "unknown or disabled agent");
+        }
     }
 
     /// Минимальный валидный PNG (важна только сигнатура) в base64.
@@ -1666,7 +2494,7 @@ mod tests {
             return;
         };
         let db = Database::open_db(&db_url).await.expect("postgres");
-        let app = router(AppState::new(db, cfg));
+        let app = router(AppState::new(db, cfg).unwrap());
         let req = Request::get("/v1/media/999999999")
             .header(header::AUTHORIZATION, "Bearer s3cret")
             .body(Body::empty())
@@ -1749,11 +2577,16 @@ mod tests {
             serde_json::json!({"chat_id": 3, "time": 42, "message": "full", "tools": [], "done": true})
         );
 
-        let error = serde_json::to_value(StreamOut::Error {
-            error: "boom".into(),
-        })
+        let error = serde_json::to_value(StreamOut::Error(ErrorBody::new(
+            StatusCode::BAD_GATEWAY,
+            "boom",
+            42,
+        )))
         .unwrap();
-        assert_eq!(error, serde_json::json!({"error": "boom"}));
+        assert_eq!(
+            error,
+            serde_json::json!({"error":"boom","message":"boom","code":"bad_gateway","request_id":42})
+        );
     }
 
     #[test]

@@ -9,6 +9,9 @@ use tokio_stream::Stream;
 /// Ошибки LLM-слоя. Наружу уходят как `ObScapeError::Llm` → HTTP 502.
 #[derive(Debug)]
 pub enum AgentError {
+    ContextTooLarge,
+    ResponseTooLarge,
+    InvalidText,
     /// Сетевая/HTTP-ошибка при обращении к апстриму.
     Http(reqwest::Error),
     /// Ошибка сериализации/десериализации JSON.
@@ -19,7 +22,11 @@ pub enum AgentError {
     TruncatedResponse(String),
     /// Апстрим ответил не-2xx. Тело ответа сохраняется: именно там
     /// лежит настоящая причина (`model not found`, `context overflow`).
-    Upstream { status: u16, body: String },
+    Upstream {
+        status: u16,
+        retry_after_secs: Option<u64>,
+        body: String,
+    },
     /// Прочие ошибки .
     Other(String),
     /// Не найден агент с таким именем .
@@ -30,16 +37,49 @@ pub enum AgentError {
     ToolCall(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderFailure {
+    RateLimited,
+    Credentials,
+    Context,
+    Temporary,
+    Rejected,
+}
+
+impl ProviderFailure {
+    pub fn classify(status: u16, body: &str) -> Self {
+        match status {
+            429 => Self::RateLimited,
+            401 | 403 => Self::Credentials,
+            413 => Self::Context,
+            400 | 422
+                if serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .is_some_and(|v| v["error"]["code"] == "context_length_exceeded") =>
+            {
+                Self::Context
+            }
+            408 | 500..=599 => Self::Temporary,
+            _ => Self::Rejected,
+        }
+    }
+}
+
 impl std::fmt::Display for AgentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AgentError::ContextTooLarge => {
+                f.write_str("system instructions and current turn exceed context budget")
+            }
+            AgentError::ResponseTooLarge => f.write_str("upstream response exceeds byte limit"),
+            AgentError::InvalidText => f.write_str("invalid upstream text"),
             AgentError::Http(e) => write!(f, "http: {e}"),
             AgentError::Json(e) => write!(f, "json: {e}"),
             AgentError::EmptyResponse => write!(f, "Empty response from upstream"),
             AgentError::TruncatedResponse(reason) => {
                 write!(f, "upstream response incomplete (finish_reason: {reason})")
             }
-            AgentError::Upstream { status, body } => {
+            AgentError::Upstream { status, body, .. } => {
                 write!(f, "upstream returned {status}")?;
                 let body = body.trim();
                 if !body.is_empty() {
@@ -116,36 +156,100 @@ pub async fn make_reply_with_tools(
     history: &[JsonMessageContent],
     tools: &[ToolSpec],
 ) -> Result<LlmReply, AgentError> {
-    // История передаётся как есть: сообщение пользователя должно быть
-    // уже добавлено в неё вызывающей стороной.
-    let wire_history: Vec<LlmMessage> = history.iter().map(LlmMessage::from).collect();
     if !tools.is_empty() && agent.backend != Backend::OpenAI {
         return Err(AgentError::ToolCall(
             "tools are supported only with the openai backend".into(),
         ));
     }
-    match agent.backend {
-        Backend::OpenAI => make_openai_request(http, cfg, agent, wire_history, tools).await,
-        Backend::Ollama => make_ollama_request(cfg, agent, wire_history)
-            .await
-            .map(LlmReply::Text),
-    }
+    let mut timer = ModelTimer::new(agent.backend, false);
+    let response = send(http, cfg, agent, history, false, tools).await?;
+    let bytes = read_bounded(response, MAX_RESPONSE_BYTES).await?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    record_usage(&json, agent.backend);
+    let result = match agent.backend {
+        Backend::OpenAI => parse_openai_reply(&json),
+        Backend::Ollama => {
+            if json["done_reason"] == "length" || json["done"] == false {
+                return Err(AgentError::TruncatedResponse(
+                    "incomplete Ollama reply".into(),
+                ));
+            }
+            let text = json["message"]["content"]
+                .as_str()
+                .ok_or(AgentError::EmptyResponse)?;
+            validate_text(text)?;
+            Ok(LlmReply::Text(text.into()))
+        }
+    };
+    timer.completed = result.is_ok();
+    result
 }
 
 /// Запрос к модели со стримом: возвращает поток дельт.
 ///
-/// Ошибки установления соединения и не-2xx приходят первым элементом
-/// потока, чтобы вызывающий код (SSE-хэндлер) обрабатывал их единообразно.
+/// Ошибки подключения и HTTP-статуса возвращаются до начала потока.
 pub async fn make_stream_request(
     http: &Client,
     cfg: &Config,
     agent: &AgentConfig,
     history: &[JsonMessageContent],
 ) -> Result<DeltaStream, AgentError> {
-    let wire_history: Vec<LlmMessage> = history.iter().map(LlmMessage::from).collect();
-    match agent.backend {
-        Backend::OpenAI => stream_openai(http, cfg, agent, wire_history).await,
-        Backend::Ollama => stream_ollama(cfg, agent, wire_history).await,
+    let timer = ModelTimer::new(agent.backend, true);
+    let response = send(http, cfg, agent, history, true, &[]).await?;
+    let stream = deltas(response.bytes_stream(), agent.backend);
+    Ok(Box::pin(async_stream::stream! {
+        let mut timer = timer;
+        futures_util::pin_mut!(stream);
+        while let Some(item) = stream.next().await {
+            let failed = item.is_err();
+            yield item;
+            if failed { return; }
+        }
+        timer.completed = true;
+    }))
+}
+
+/// Сохраняет контекст запроса даже при отмене потока клиентом.
+struct ModelTimer {
+    span: tracing::Span,
+    started: std::time::Instant,
+    backend: Backend,
+    stream: bool,
+    completed: bool,
+}
+impl ModelTimer {
+    fn new(backend: Backend, stream: bool) -> Self {
+        Self {
+            span: tracing::Span::current(),
+            started: std::time::Instant::now(),
+            backend,
+            stream,
+            completed: false,
+        }
+    }
+}
+impl Drop for ModelTimer {
+    fn drop(&mut self) {
+        tracing::info!(parent: &self.span, backend = ?self.backend, stream = self.stream,
+            completed = self.completed, llm_ms = self.started.elapsed().as_millis() as u64, "model call ended");
+    }
+}
+
+fn record_usage(json: &serde_json::Value, backend: Backend) {
+    let (input, output) = match backend {
+        Backend::OpenAI => (
+            &json["usage"]["prompt_tokens"],
+            &json["usage"]["completion_tokens"],
+        ),
+        Backend::Ollama => (&json["prompt_eval_count"], &json["eval_count"]),
+    };
+    if input.is_u64() || output.is_u64() {
+        tracing::info!(
+            ?backend,
+            input_tokens = input.as_u64(),
+            output_tokens = output.as_u64(),
+            "model usage"
+        );
     }
 }
 
@@ -184,39 +288,199 @@ fn openai_body(
     ))
 }
 
-/// Собрать `reqwest::RequestBuilder` с авторизацией и per-agent таймаутом.
-fn openai_request(
-    http: &Client,
-    agent: &AgentConfig,
-    body: &serde_json::Value,
-) -> reqwest::RequestBuilder {
-    http.post(agent.api_url.clone())
-        .bearer_auth(agent.api_key.clone())
-        .json(body)
-        .timeout(std::time::Duration::from_secs(agent.timeout_secs))
+pub(crate) const MAX_CONTEXT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+
+fn validate_text(text: &str) -> Result<(), AgentError> {
+    if text.contains('\0') {
+        return Err(AgentError::InvalidText);
+    }
+    if text.trim().is_empty() {
+        return Err(AgentError::EmptyResponse);
+    }
+    Ok(())
 }
 
-/// OpenAI-совместимый chat completions без стрима (прежний путь).
-async fn make_openai_request(
+// Системные инструкции обязательны. Из обычных сообщений берём
+// непрерывный суффикс, начинающийся с пользовательской реплики.
+fn budget(body: &mut serde_json::Value, limit: usize) -> Result<(), AgentError> {
+    let mut size = serde_json::to_vec(body)?.len();
+    let messages = body["messages"]
+        .as_array_mut()
+        .ok_or(AgentError::ContextTooLarge)?;
+    let mut keep_from = 0;
+    for (i, msg) in messages.iter().enumerate() {
+        if msg["role"] == "system" {
+            continue;
+        }
+        if msg["role"] == "user" && size <= limit {
+            keep_from = i;
+            break;
+        }
+        size = size.saturating_sub(serde_json::to_vec(msg)?.len() + 1);
+        keep_from = i + 1;
+    }
+    if keep_from > 0 {
+        let mut i = 0;
+        messages.retain(|m| {
+            i += 1;
+            i > keep_from || m["role"] == "system"
+        });
+        if !messages.iter().any(|m| m["role"] == "user") {
+            return Err(AgentError::ContextTooLarge);
+        }
+    }
+    if size > limit {
+        return Err(AgentError::ContextTooLarge);
+    }
+    Ok(())
+}
+
+async fn send(
     http: &Client,
     cfg: &Config,
     agent: &AgentConfig,
-    wire_history: Vec<LlmMessage>,
+    history: &[JsonMessageContent],
+    stream: bool,
     tools: &[ToolSpec],
-) -> Result<LlmReply, AgentError> {
-    let body = openai_body(agent, wire_history, false, tools);
-    let response = openai_request(http, agent, &body).send().await?;
+) -> Result<reqwest::Response, AgentError> {
+    let messages = history.iter().map(LlmMessage::from).collect();
+    let (request, mut body) = match agent.backend {
+        Backend::OpenAI => (
+            http.post(&agent.api_url).bearer_auth(&agent.api_key),
+            openai_body(agent, messages, stream, tools),
+        ),
+        Backend::Ollama => {
+            let mut url = reqwest::Url::parse(&agent.api_url)
+                .map_err(|_| AgentError::Other("invalid Ollama URL".into()))?;
+            url.set_path(&format!("{}/api/chat", url.path().trim_end_matches('/')));
+            (
+                http.post(url),
+                serde_json::json!({"model":agent.model_id,"messages":ollama_messages(messages)?,"stream":stream}),
+            )
+        }
+    };
+    budget(&mut body, MAX_CONTEXT_BYTES)?;
+    let bytes = serde_json::to_vec(&body)?;
+    tracing::info!(backend = ?agent.backend, stream, context_bytes = bytes.len(),
+        message_count = body["messages"].as_array().map_or(0, Vec::len), "model request");
+    if cfg.verbose {
+        let roles: Vec<_> = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        crate::vlog!(cfg, "roles (first 64): {roles:?}");
+    }
+    dump_context(cfg, &body);
+    drop(body);
+    let response = request
+        .header("content-type", "application/json")
+        .body(bytes)
+        .timeout(std::time::Duration::from_secs(agent.timeout_secs))
+        .send()
+        .await?;
     let status = response.status();
+    tracing::info!(upstream_status = status.as_u16(), "model response headers");
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        crate::vlog!(cfg, "upstream {status}, body: {body}");
+        let retry_after_secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let bytes = read_bounded(response, MAX_DIAGNOSTIC_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(AgentError::Upstream {
             status: status.as_u16(),
-            body,
+            retry_after_secs,
+            body: String::from_utf8_lossy(&bytes).chars().take(400).collect(),
         });
     }
-    let response = response.json::<serde_json::Value>().await?;
-    parse_openai_reply(&response)
+    Ok(response)
+}
+
+fn dump_context(cfg: &Config, body: &serde_json::Value) {
+    if std::env::var("OBSCAPE_DUMP_CONTEXT").as_deref() != Ok("1") {
+        return;
+    }
+    let mut secrets = vec![cfg.database_url.as_str()];
+    secrets.extend(cfg.api_token.as_deref());
+    secrets.extend(cfg.user_tokens.iter().flatten().map(|u| u.token.as_str()));
+    for agent in cfg.agents.values() {
+        secrets.extend([agent.api_key.as_str(), agent.api_url.as_str()]);
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut remaining = 2048;
+    for message in body["messages"].as_array().into_iter().flatten().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let role = message["role"].as_str().unwrap_or_default();
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
+        let excerpt = redact_excerpt(text, &secrets, remaining);
+        remaining = remaining.saturating_sub(excerpt.chars().count() + 1);
+        eprintln!("[context] {role} {excerpt:?}");
+    }
+}
+
+fn redact_excerpt(text: &str, secrets: &[&str], limit: usize) -> String {
+    let mut safe = text.to_owned();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        safe = safe.replace(secret, "***");
+    }
+    let mut out = String::new();
+    for line in safe.lines() {
+        let lower = line.to_ascii_lowercase();
+        let line = if [
+            "bearer",
+            "password",
+            "secret",
+            "token",
+            "api_key",
+            "api-key",
+            "api key",
+            "authorization",
+            "://",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
+            "[redacted]"
+        } else {
+            line
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.extend(line.chars().take(limit));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.chars().take(limit).collect()
+}
+
+async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, AgentError> {
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - data.len() {
+            return Err(AgentError::ResponseTooLarge);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 /// Разобрать ответ OpenAI completions: обычный текст или вызов инструментов.
@@ -246,7 +510,12 @@ fn parse_openai_reply(response: &serde_json::Value) -> Result<LlmReply, AgentErr
         for call in calls {
             let tool: ToolCall = serde_json::from_value(call.clone())
                 .map_err(|e| AgentError::ToolCall(e.to_string()))?;
-            if tool.kind != "function" || tool.function.name.trim().is_empty() {
+            if tool.kind != "function"
+                || tool.function.name.trim().is_empty()
+                || tool.id.contains('\0')
+                || tool.function.name.contains('\0')
+                || tool.function.arguments.contains('\0')
+            {
                 return Err(AgentError::ToolCall(
                     "tool call must be a non-empty `function`".into(),
                 ));
@@ -261,9 +530,7 @@ fn parse_openai_reply(response: &serde_json::Value) -> Result<LlmReply, AgentErr
     let content = message["content"]
         .as_str()
         .ok_or(AgentError::EmptyResponse)?;
-    if content.is_empty() {
-        return Err(AgentError::EmptyResponse);
-    }
+    validate_text(content)?;
     Ok(LlmReply::Text(content.to_string()))
 }
 
@@ -278,71 +545,75 @@ fn parse_openai_response(response: &serde_json::Value) -> Result<String, AgentEr
     }
 }
 
-/// OpenAI-совместимый стрим: SSE-чанки `data: {...}` до `data: [DONE]`.
-///
-/// Каждый чанк отдаётся вызывающему сразу после получения, поэтому
-/// ответ модели виден по мере генерации, а соединение не простаивает
-/// в ожидании всего ответа.
-async fn stream_openai(
-    http: &Client,
-    cfg: &Config,
-    agent: &AgentConfig,
-    wire_history: Vec<LlmMessage>,
-) -> Result<DeltaStream, AgentError> {
-    let body = openai_body(agent, wire_history, true, &[]);
-    crate::vlog!(
-        cfg,
-        "openai stream request to {} model `{}`",
-        agent.api_url,
-        agent.model_id
-    );
-    let response = openai_request(http, agent, &body).send().await?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        crate::vlog!(cfg, "upstream {status}, body: {body}");
-        return Err(AgentError::Upstream {
-            status: status.as_u16(),
-            body,
-        });
-    }
-    Ok(Box::pin(sse_deltas(response)))
-}
-
-/// Разбор SSE-потока в поток текстовых дельт.
-///
-/// Строки разбираются вручную (без стороннего SSE-парсера): нас
-/// интересуют только строки `data:`. Буфер нужен потому, что сетевой
-/// чанк может оборвать строку посередине.
-fn sse_deltas(response: reqwest::Response) -> impl Stream<Item = Result<String, AgentError>> {
-    async_stream::stream! {
-        let mut buf = String::new();
-        let mut stream = response.bytes_stream();
+// Считаем все байты потока, включая комментарии и незаконченные строки.
+// UTF-8 декодируется только после сборки строки из сетевых фрагментов.
+fn deltas<B: AsRef<[u8]>>(
+    mut stream: impl Stream<Item = Result<B, reqwest::Error>> + Unpin,
+    backend: Backend,
+) -> impl Stream<Item = Result<String, AgentError>> {
+    async_stream::try_stream! {
+        let mut remaining = MAX_RESPONSE_BYTES;
+        let mut line = Vec::new();
+        let mut has_text = false;
         while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(e) => {
-                    yield Err(AgentError::Http(e));
-                    return;
+            let chunk = chunk?;
+            let bytes = chunk.as_ref();
+            remaining = remaining.checked_sub(bytes.len()).ok_or(AgentError::ResponseTooLarge)?;
+            for part in bytes.split_inclusive(|b| *b == b'\n') {
+                line.extend_from_slice(part);
+                if !line.ends_with(b"\n") {
+                    continue;
                 }
-            };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let line: String = buf.drain(..=pos).collect();
-                match parse_sse_line(line.trim_end_matches(['\r', '\n'])) {
-                    SseLine::Delta(text) => yield Ok(text),
-                    SseLine::Done => return,
-                    SseLine::None => {}
+                let (text, done) = parse_stream_line(&line, backend)?;
+                line.clear();
+                if text.contains('\0') {
+                    Err(AgentError::InvalidText)?;
+                }
+                if !text.is_empty() {
+                    has_text |= !text.trim().is_empty();
+                    yield text;
+                }
+                if done {
+                    if !has_text {
+                        Err(AgentError::EmptyResponse)?;
+                    }
+                    return;
                 }
             }
         }
-        // Апстрим закрыл соединение без `[DONE]`: данные уже отданы,
-        // а вызывающий сохранит то, что успел получить.
+        Err(AgentError::TruncatedResponse("unexpected EOF".into()))?;
+    }
+}
+
+fn parse_stream_line(line: &[u8], backend: Backend) -> Result<(String, bool), AgentError> {
+    let raw = std::str::from_utf8(line)
+        .map_err(|_| AgentError::InvalidText)?
+        .trim_end();
+    if backend == Backend::Ollama && !raw.is_empty() {
+        let v: serde_json::Value = serde_json::from_str(raw)?;
+        record_usage(&v, Backend::Ollama);
+        if v.get("error").is_some() || v["done_reason"] == "length" {
+            return Err(AgentError::InvalidText);
+        }
+        return Ok((
+            v["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            v["done"] == true,
+        ));
+    }
+    match parse_sse_line(raw) {
+        SseLine::Delta(t) => Ok((t, false)),
+        SseLine::Done => Ok((String::new(), true)),
+        SseLine::Invalid => Err(AgentError::InvalidText),
+        SseLine::None => Ok((String::new(), false)),
     }
 }
 
 /// Одна значимая строка SSE-потока.
 enum SseLine {
+    Invalid,
     /// Очередная порция текста.
     Delta(String),
     /// `data: [DONE]` — конец ответа.
@@ -360,8 +631,16 @@ fn parse_sse_line(line: &str) -> SseLine {
         return SseLine::Done;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-        return SseLine::None;
+        return SseLine::Invalid;
     };
+    record_usage(&value, Backend::OpenAI);
+    if value.get("error").is_some()
+        || value["choices"][0]["finish_reason"]
+            .as_str()
+            .is_some_and(|r| r != "stop")
+    {
+        return SseLine::Invalid;
+    }
     // Основной путь — `delta.content`; `message.content` встречается
     // у серверов, которые отдают один чанк вместо потока.
     let delta = value["choices"][0]["delta"]["content"]
@@ -373,128 +652,6 @@ fn parse_sse_line(line: &str) -> SseLine {
     } else {
         SseLine::Delta(delta.to_string())
     }
-}
-
-/// Локальный Ollama через `ollama-rs`. `agent.api_url` — адрес сервера
-/// (`http://127.0.0.1:11434`), `agent.model_id` — имя модели.
-async fn make_ollama_request(
-    cfg: &Config,
-    agent: &AgentConfig,
-    wire_history: Vec<LlmMessage>,
-) -> Result<String, AgentError> {
-    use ollama_rs::generation::chat::request::ChatMessageRequest;
-
-    let ollama = build_ollama(agent)?;
-    let messages = ollama_messages(wire_history)?;
-    let request = ChatMessageRequest::new(agent.model_id.clone(), messages);
-    crate::vlog!(
-        cfg,
-        "ollama request to {} model `{}`",
-        agent.api_url,
-        agent.model_id
-    );
-    // У ollama-rs своего таймаута нет — свой задаём явно.
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(agent.timeout_secs),
-        ollama.send_chat_messages(request),
-    )
-    .await
-    .map_err(|_| {
-        AgentError::Other(format!(
-            "ollama request timed out after {}s",
-            agent.timeout_secs
-        ))
-    })?
-    .map_err(|e| {
-        crate::vlog!(cfg, "ollama error: {e}");
-        AgentError::Other(format!("ollama: {e}"))
-    })?;
-
-    let content = response.message.content;
-    if content.is_empty() {
-        return Err(AgentError::EmptyResponse);
-    }
-    Ok(content)
-}
-
-/// Стрим Ollama через `ollama-rs` (`send_chat_messages_stream`).
-///
-/// У `ChatMessageResponseStream` нет таймаута на весь поток: держим
-/// ограничение на установление соединения и на паузу между чанками.
-async fn stream_ollama(
-    cfg: &Config,
-    agent: &AgentConfig,
-    wire_history: Vec<LlmMessage>,
-) -> Result<DeltaStream, AgentError> {
-    use ollama_rs::generation::chat::request::ChatMessageRequest;
-
-    let ollama = build_ollama(agent)?;
-    let messages = ollama_messages(wire_history)?;
-    let request = ChatMessageRequest::new(agent.model_id.clone(), messages);
-    crate::vlog!(
-        cfg,
-        "ollama stream request to {} model `{}`",
-        agent.api_url,
-        agent.model_id
-    );
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(agent.timeout_secs),
-        ollama.send_chat_messages_stream(request),
-    )
-    .await
-    .map_err(|_| {
-        AgentError::Other(format!(
-            "ollama stream did not start within {}s",
-            agent.timeout_secs
-        ))
-    })?
-    .map_err(|e| {
-        crate::vlog!(cfg, "ollama stream error: {e}");
-        AgentError::Other(format!("ollama: {e}"))
-    })?;
-
-    let cfg = cfg.clone();
-    let timeout = std::time::Duration::from_secs(agent.timeout_secs);
-    let mut stream = stream;
-    let collect = async_stream::stream! {
-        loop {
-            let next = tokio::time::timeout(timeout, stream.next()).await;
-            match next {
-                // Поток закончился.
-                Ok(None) => return,
-                Ok(Some(Err(_))) => {
-                    // `ollama-rs` теряет причину и отдаёт `()`.
-                    crate::vlog!(&cfg, "ollama stream failed");
-                    yield Err(AgentError::Other(
-                        "ollama: stream failed (see ollama server logs)".to_string(),
-                    ));
-                    return;
-                }
-                Ok(Some(Ok(chunk))) => {
-                    if !chunk.message.content.is_empty() {
-                        yield Ok(chunk.message.content);
-                    }
-                    if chunk.done {
-                        return;
-                    }
-                }
-                Err(_) => {
-                    yield Err(AgentError::Other(format!(
-                        "ollama stream stalled for {}s",
-                        timeout.as_secs()
-                    )));
-                    return;
-                }
-            }
-        }
-    };
-    Ok(Box::pin(collect))
-}
-
-/// Общий конструктор клиента Ollama.
-fn build_ollama(agent: &AgentConfig) -> Result<ollama_rs::Ollama, AgentError> {
-    ollama_rs::Ollama::try_new(agent.api_url.clone())
-        .map_err(|e| AgentError::Other(format!("invalid ollama api_url `{}`: {e}", agent.api_url)))
 }
 
 /// История чата → сообщения Ollama. Картинки (`save_media` не влияет)
@@ -559,6 +716,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_preserves_system_and_complete_tool_turns() {
+        let mut body = serde_json::json!({"messages":[
+            {"role":"system","content":"keep"},
+            {"role":"user","content":"old"},
+            {"role":"assistant","tool_calls":[{}]},
+            {"role":"tool","content":"result"},
+            {"role":"user","content":"new"},
+            {"role":"assistant","tool_calls":[{}]},
+            {"role":"tool","content":"keep"}
+        ]});
+        let limit = serde_json::to_vec(&body).unwrap().len() - 1;
+        budget(&mut body, limit).unwrap();
+        assert_eq!(body["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["content"], "new");
+        let exact = serde_json::to_vec(&body).unwrap().len();
+        budget(&mut body, exact).unwrap();
+        assert!(matches!(
+            budget(&mut body, exact - 1),
+            Err(AgentError::ContextTooLarge)
+        ));
+    }
+
+    #[test]
+    fn context_dump_is_bounded_and_masks_secrets() {
+        let text = "hello xyz\nAuthorization: Bearer abc\nhttps://private/db\npassword=p";
+        let result = redact_excerpt(text, &["xyz"], 100);
+        assert_eq!(result, "hello ***\n[redacted]\n[redacted]\n[redacted]");
+        assert_eq!(redact_excerpt("привет", &[], 3), "при");
+    }
+
+    #[test]
+    fn rejects_nul_in_model_text() {
+        let body = serde_json::json!({"choices":[{"message":{"content":"hi\0"}}]});
+        assert!(matches!(
+            parse_openai_reply(&body),
+            Err(AgentError::InvalidText)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_handles_split_utf8_and_limits_unterminated_lines() {
+        let raw = "data: {\"choices\":[{\"delta\":{\"content\":\"ёж\"}}]}\n\ndata: [DONE]\n";
+        let chunks = tokio_stream::iter(raw.as_bytes().chunks(1).map(Ok));
+        let result: Vec<_> = deltas(chunks, Backend::OpenAI).collect().await;
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].as_ref().unwrap(), "ёж");
+
+        let chunks = tokio_stream::iter([Ok(vec![b'x'; MAX_RESPONSE_BYTES]), Ok(vec![b'x'])]);
+        let result: Vec<_> = deltas(chunks, Backend::OpenAI).collect().await;
+        assert!(matches!(
+            result.as_slice(),
+            [Err(AgentError::ResponseTooLarge)]
+        ));
+    }
+
+    #[test]
     fn parses_openai_delta_chunks() {
         let chunk = r#"data: {"choices":[{"delta":{"content":"Hel"}}]}"#;
         assert!(matches!(parse_sse_line(chunk), SseLine::Delta(t) if t == "Hel"));
@@ -579,12 +793,13 @@ mod tests {
         assert!(matches!(parse_sse_line(""), SseLine::None));
         assert!(matches!(parse_sse_line("event: message"), SseLine::None));
         assert!(matches!(parse_sse_line(": keep-alive"), SseLine::None));
-        assert!(matches!(parse_sse_line("data: not-json"), SseLine::None));
+        assert!(matches!(parse_sse_line("data: not-json"), SseLine::Invalid));
     }
 
     #[test]
     fn upstream_error_display_includes_body() {
         let err = AgentError::Upstream {
+            retry_after_secs: None,
             status: 400,
             body: r#"{"error":"model not found"}"#.into(),
         };
@@ -596,6 +811,7 @@ mod tests {
     #[test]
     fn upstream_error_body_is_truncated() {
         let err = AgentError::Upstream {
+            retry_after_secs: None,
             status: 500,
             body: "я".repeat(1000),
         };
