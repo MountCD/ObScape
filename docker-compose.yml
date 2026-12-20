@@ -1,7 +1,7 @@
 # Секреты и порты берутся из .env (см. .env.example).
 services:
   db:
-    image: postgres:16
+    image: &postgres postgres:16@sha256:46c592b0bb6e4fe0b4278f2263ce1fe1e82354d143ffb55469e17a07a0fe0a2f
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -9,28 +9,67 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-obscape}"]
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-postgres}", "-d", "${POSTGRES_DB:-obscape}"]
       interval: 5s
       timeout: 3s
       retries: 10
     restart: unless-stopped
-  ob_core:
-    build: .
+  migrate:
+    image: *postgres
     depends_on:
       db:
         condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-obscape}
+      OBSCAPE_APP_PASSWORD: ${OBSCAPE_APP_PASSWORD:?set a separate runtime password}
     volumes:
-      - "./config.toml:/etc/obscape/config.toml:ro"
-    # Пробрасывает OBSISTENT_AGENT_*_API_KEY и прочие OBSISTENT_* из .env.
+      - "./db:/migrations:ro"
+    command: ["psql", "-X", "-f", "/migrations/migrate.sql"]
+    restart: "no"
+  ob_core:
+    image: ob_core:latest
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - "./config.toml:/home/obscape/config.toml:ro"
     env_file:
-      - path: .env
+      - path: .env.core
         required: false
     environment:
-      # Переопределяет database_url из config.toml (CLI > ENV > TOML).
-      OBSISTENT_DATABASE: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-obscape}
+      - OBSISTENT_DATABASE=postgres://db:5432
+      - OBSISTENT_DB_USER=obscape_app
+      - OBSISTENT_DB_PASSWORD=${OBSCAPE_APP_PASSWORD:?set a separate runtime password}
+      - OBSISTENT_DB_NAME=${POSTGRES_DB:-obscape}
+      - OBSCAPE_EXTERNAL_MIGRATIONS=1
+      - OBSISTENT_API_TOKEN
+      - OBSISTENT_AGENT_PRIMARY_API_KEY
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:11080/v1/health"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+    # На Linux даёт контейнеру имя host.docker.internal для хоста:
+    # api_url вида http://host.docker.internal:1234 достучится до
+    # локальной модели на хосте (127.0.0.1 из контейнера — это контейнер).
+    # Сам апстрим при этом должен слушать не только 127.0.0.1, а 0.0.0.0.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
-      - "${OB_PORT:-11080}:11080"
+      # Только loopback хоста. Для внешнего доступа — reverse proxy/туннель
+      # с TLS, а не публикация контейнера в сеть.
+      - "127.0.0.1:${OB_PORT:-11080}:11080"
+    # Бюджет одного запроса = max(timeout_secs агента) + 60 с (slack),
+    # по умолчанию 120 + 60 = 180 с. Compose по умолчанию ждёт всего 10 с
+    # и убивает запрос на середине генерации (R28). 240 с = запрос + запас
+    # на MCP/БД; axum при SIGTERM перестаёт принимать новые соединения и
+    # дожидается активных.
+    stop_grace_period: 240s
     restart: unless-stopped
-
+  
 volumes:
   pgdata:

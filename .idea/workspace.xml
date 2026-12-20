@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="AutoImportSettings">
+    <option name="autoReloadType" value="ALL" />
+  </component>
+  <component name="CargoProjects">
+    <cargoProject FILE="$PROJECT_DIR$/Cargo.toml">
+      <package file="$PROJECT_DIR$/ob_common">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/ob_core">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/ob_lib">
+        <feature name="default" enabled="true" />
+      </package>
+    </cargoProject>
+  </component>
+  <component name="ChangeListManager">
+    <list default="true" id="0c9256f0-e491-4ad1-822d-a266bd780a15" name="Changes" comment="" />
+    <option name="SHOW_DIALOG" value="false" />
+    <option name="HIGHLIGHT_CONFLICTS" value="true" />
+    <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
+    <option name="LAST_RESOLUTION" value="IGNORE" />
+  </component>
+  <component name="Git.Settings">
+    <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
+  </component>
+  <component name="MacroExpansionManager">
+    <option name="directoryName" value="kUHrZ3H3" />
+  </component>
+  <component name="NextEditCompletionFeaturesState">
+    <decayedCancelled>
+      <entry key="MS100" value="1.0000008557665665" />
+      <entry key="MS500" value="1.0909875101451338" />
+      <entry key="S2" value="2.63275663356567" />
+      <entry key="S5" value="5.505636202958854" />
+      <entry key="S10" value="9.205948166640903" />
+      <entry key="S30" value="18.380328912609574" />
+      <entry key="S60" value="23.985259742329465" />
+      <entry key="M2" value="27.935752019311376" />
+      <entry key="M5" value="30.832184530914773" />
+      <entry key="M10" value="32.04572676967184" />
+      <entry key="M15" value="32.62596085500543" />
+      <entry key="M30" value="33.49033338009102" />
+      <entry key="H1" value="34.128356714678304" />
+      <entry key="H2" value="34.52864745795906" />
+      <entry key="H4" value="34.754498518452934" />
+      <entry key="D1" value="34.95763023590562" />
+      <entry key="W1" value="34.99391038580844" />
+    </decayedCancelled>
+    <decayedSelected>
+      <entry key="MS100" value="0.0" />
+      <entry key="MS500" value="0.0" />
+      <entry key="S2" value="0.0" />
+      <entry key="S5" value="0.0" />
+      <entry key="S10" value="0.0" />
+      <entry key="S30" value="0.0" />
+      <entry key="S60" value="0.0" />
+      <entry key="M2" value="0.0" />
+      <entry key="M5" value="0.0" />
+      <entry key="M10" value="0.0" />
+      <entry key="M15" value="0.0" />
+      <entry key="M30" value="0.0" />
+      <entry key="H1" value="0.0" />
+      <entry key="H2" value="0.0" />
+      <entry key="H4" value="0.0" />
+      <entry key="D1" value="0.0" />
+      <entry key="W1" value="0.0" />
+    </decayedSelected>
+    <decayedShown>
+      <entry key="MS100" value="0.9201884490833148" />
+      <entry key="MS500" value="1.073239037909906" />
+      <entry key="S2" value="2.6230898178254094" />
+      <entry key="S5" value="5.497778488600047" />
+      <entry key="S10" value="9.19933600052713" />
+      <entry key="S30" value="18.375830149340995" />
+      <entry key="S60" value="23.982293645193135" />
+      <entry key="M2" value="27.934013800621752" />
+      <entry key="M5" value="30.83141350881996" />
+      <entry key="M10" value="32.04532296001448" />
+      <entry key="M15" value="32.62568426283129" />
+      <entry key="M30" value="33.490188634643246" />
+      <entry key="H1" value="34.12828172522813" />
+      <entry key="H2" value="34.528609110274274" />
+      <entry key="H4" value="34.7544790999094" />
+      <entry key="D1" value="34.95762696245022" />
+      <entry key="W1" value="34.99390991722255" />
+    </decayedShown>
+  </component>
+  <component name="ProjectColorInfo"><![CDATA[{
+  "associatedIndex": 2,
+  "fromUser": false
+}]]></component>
+  <component name="ProjectId" id="3MsNdUiIyFhAN8lP0qsVxsMZbte" />
+  <component name="ProjectViewState">
+    <option name="hideEmptyMiddlePackages" value="true" />
+    <option name="showLibraryContents" value="true" />
+  </component>
+  <component name="PropertiesComponent"><![CDATA[{
+  "keyToString": {
+    "ModuleVcsDetector.initialDetectionPerformed": "true",
+    "RunOnceActivity.ShowReadmeOnStart": "true",
+    "RunOnceActivity.rust.reset.selective.auto.import": "true",
+    "RunOnceActivity.typescript.service.memoryLimit.init": "true",
+    "git-widget-placeholder": "astra/review",
+    "node.js.detected.package.eslint": "true",
+    "node.js.detected.package.tslint": "true",
+    "node.js.selected.package.eslint": "(autodetect)",
+    "node.js.selected.package.tslint": "(autodetect)",
+    "org.rust.cargo.project.model.PROJECT_DISCOVERY": "true",
+    "org.rust.cargo.project.model.impl.CargoExternalSystemProjectAware.subscribe.first.balloon": "",
+    "settings.editor.selected.configurable": "com.intellij.air.settings.ai.providers"
+  }
+}]]></component>
+  <component name="RustProjectSettings">
+    <option name="toolchainHomeDirectory" value="$USER_HOME$/.cargo/bin" />
+  </component>
+  <component name="TaskManager">
+    <task active="true" id="Default" summary="Default task">
+      <changelist id="0c9256f0-e491-4ad1-822d-a266bd780a15" name="Changes" comment="" />
+      <created>1796135414873</created>
+      <option name="number" value="Default" />
+      <option name="presentableId" value="Default" />
+      <updated>1796135414873</updated>
+    </task>
+    <servers />
+  </component>
+</project>
